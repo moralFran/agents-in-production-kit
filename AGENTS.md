@@ -26,8 +26,9 @@ agent editing it.
   Add a test in `tests/` for every bug you fix or behaviour you add. The tests use fake `codex`/`claude` CLIs
   (`tests/fakecli.py`) and throwaway git repositories; they never call a model.
 - `python3 scripts/kit test --live` runs the opt-in live evals in `tests/live/` (real `claude`/`codex` CLIs on the
-  plan login, minutes per case): subagents keep the guard, the repository rules and the kit context. Run it after
-  changing hooks, and never from CI.
+  plan login, minutes per case): subagents keep the guard, the repository rules, the kit context and the project
+  memory's current rules. The Codex case fails at once when the copy of the plugin Codex runs is not this checkout.
+  Run it after changing hooks, and never from CI.
 - Commit or push only when the user asks. Never `git add -A`; add the paths you changed.
 - Scripts only read the user's repository's git data. Snapshots go in a private repository inside the run folder
   (`plugins/core/lib/xvendor.py`, `Shadow`), run folders ignore themselves with their own `.gitignore`, and nothing is

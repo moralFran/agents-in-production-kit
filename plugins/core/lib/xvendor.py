@@ -9,10 +9,12 @@ tree live in a private "shadow" git repository inside the run folder, and run fo
 own .gitignore, never by writing to .git/.
 """
 import contextlib
+import errno
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -104,6 +106,281 @@ def new_run_dir(root, name):
         except FileExistsError:
             continue
     die(f"cannot create a run folder next to {base}")
+
+
+FINISHED = ("agreed", "accepted")       # a review or a bug fix that ended in agreement: nothing in it waits for anyone
+RUN_MARKERS = ("state.json", "facts.json", "analysis.json", "report.html", "shadow.git")   # what says what a run is
+# What the kit itself writes in a run of each kind. A folder is a run only with its kind's name and these pieces: a
+# status word in some state.json, or the explorer's file names, can be anybody's notes.
+RUN_STATE_KEYS = {"pr-review-": {"host", "verifier", "base", "snapshots", "round", "status"},
+                  "bugfix-": {"host", "verifier", "test_cmd", "s_red", "round", "status"}}
+FACTS_KEYS = {"repo", "base", "head", "generated", "files", "deps"}
+NOFOLLOW_DIR = getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | os.O_RDONLY
+FD_SAFE = (hasattr(os, "fwalk") and hasattr(os, "O_NOFOLLOW") and os.scandir in os.supports_fd
+           and {os.open, os.stat, os.rename, os.unlink, os.rmdir} <= os.supports_dir_fd)
+
+
+def open_runs(root):
+    """A descriptor of this checkout's own runs folder, or None. Each step from the repository root is opened without
+    following links, so when `.agent-kit` or `runs` is a link (to another clone, a shared disk) there is no
+    descriptor: the runs behind it belong to whoever owns that place. None too when there is no runs folder. What is
+    done through the descriptor stays in the folder it was opened on, even if the path is later swapped for a link.
+    A folder that is there and cannot be opened (no permission) raises OSError: that is neither "a link" nor "empty"."""
+    if not FD_SAFE:
+        return None
+    fds = []
+    try:
+        fds.append(os.open(root.resolve(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)))
+        fds.append(os.open(KIT_DIR, NOFOLLOW_DIR, dir_fd=fds[-1]))
+        return os.open("runs", NOFOLLOW_DIR, dir_fd=fds[-1])
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT, errno.EMLINK):       # a link in the way, or nothing there
+            return None
+        raise
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def runs_owned(root):
+    """(the runs folder's path, whether it really is this checkout's own folder: see open_runs)."""
+    fd = open_runs(root)
+    if fd is not None:
+        os.close(fd)
+    return root / KIT_DIR / "runs", fd is not None
+
+
+def _stop(error):
+    """onerror for os.fwalk, which otherwise skips in silence every folder it cannot enter."""
+    raise error
+
+
+LINK_IN_THE_WAY = (errno.ELOOP, errno.ENOTDIR, errno.EMLINK)       # what opening a link without following it gives
+
+
+def _json_at(fd, name):
+    """The JSON object in the regular file `name` of the folder open as `fd`; None when it is a link (never opened) or
+    does not hold a JSON object. A file that is there and cannot be read raises OSError."""
+    try:
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)) as f:
+            data = json.load(f)
+    except OSError as e:
+        if e.errno in LINK_IN_THE_WAY:
+            return None
+        raise
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def run_entry(runs_fd, name, now=None, known_as=None):
+    """What one folder of the runs folder is: name, kind (`finished`, `open`, `human gate`, `report`, `unknown`),
+    state, bytes, days since anything in it last changed (files and folders: removing a file only changes its
+    folder's time), id (device and inode: which folder this is, whatever its name) and unreadable. Read through
+    descriptors and never through a link. Only a folder the kit wrote has a kind: its name starts with pr-review-,
+    bugfix- or explorer-, and it holds that kind's own pieces (the state with the kind's keys next to the private
+    repository; the explorer's facts). Anything else is unknown, and so is a run with a linked piece, since a linked
+    file says what another run is. A Change Explorer run is a finished report only while report.html is its newest
+    step: an analysis.json changed after it is work that was never rendered.
+
+    Any piece that is there and cannot be read (the folder, a folder inside it, its state or facts) makes the whole
+    entry `unreadable`: unknown, with the reason in `state`. That is an error for the caller to report, never the same
+    as "not a run": what could not be read was not judged. `known_as` is the run's own name when the folder is read
+    under another one (moved aside by the cleanup)."""
+    now = now or time.time()
+    on_disk, name = name, known_as or name
+    entry = {"name": name, "kind": "unknown", "state": "", "bytes": 0, "days": 0.0, "id": None, "unreadable": False}
+    try:
+        fd = os.open(on_disk, NOFOLLOW_DIR, dir_fd=runs_fd)
+    except OSError as e:
+        if e.errno in LINK_IN_THE_WAY:
+            return {**entry, "state": "link or not a folder"}
+        if e.errno == errno.ENOENT:
+            return {**entry, "state": "gone"}
+        return {**entry, "unreadable": True, "state": f"it cannot be read ({e.strerror or e})"}
+    try:
+        top = os.fstat(fd)
+        entry["id"] = (top.st_dev, top.st_ino)
+        return _read_run(fd, name, entry, top, now)
+    except OSError as e:                          # all of it or nothing: a judgement from the readable part is a guess
+        where = f": {e.filename}" if isinstance(getattr(e, "filename", None), str) else ""
+        return {**entry, "unreadable": True, "state": f"a part of it cannot be read ({e.strerror or e}{where})"}
+    finally:
+        os.close(fd)
+
+
+def _read_run(fd, name, entry, top, now):
+    """run_entry once the folder is open. Raises OSError for anything in it that is there and cannot be read."""
+    size, newest = 0, top.st_mtime
+    for _, dirs, files, dfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False, onerror=_stop):
+        for n in (*dirs, *files):
+            st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+            newest = max(newest, st.st_mtime)
+            if n in files:
+                size += st.st_size
+    entry = {**entry, "bytes": size, "days": max(0.0, (now - newest) / 86400)}
+    marks = {}
+    for n in RUN_MARKERS:
+        try:
+            marks[n] = os.stat(n, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+    is_file = lambda n: n in marks and stat.S_ISREG(marks[n].st_mode)
+    if any(not (stat.S_ISDIR(st.st_mode) if n == "shadow.git" else stat.S_ISREG(st.st_mode))
+           for n, st in marks.items()):
+        return {**entry, "state": "a linked or misplaced piece"}
+    prefix = next((p for p in RUN_STATE_KEYS if name.startswith(p)), None)
+    if prefix:
+        data = _json_at(fd, "state.json") if is_file("state.json") else None
+        if not data or not RUN_STATE_KEYS[prefix] <= set(data) or "shadow.git" not in marks:
+            return {**entry, "state": "not a run of the kit"}
+        state = str(data.get("status") or "")
+        kind = "finished" if state in FINISHED else "human gate" if state == "human_gate" else "open"
+        return {**entry, "kind": kind, "state": state}
+    if name.startswith("explorer-"):
+        facts = _json_at(fd, "facts.json") if is_file("facts.json") else None
+        if not facts or not FACTS_KEYS <= set(facts):
+            return {**entry, "state": "not a run of the kit"}
+        rendered = is_file("report.html") and all(
+            marks["report.html"].st_mtime >= marks[n].st_mtime for n in ("facts.json", "analysis.json") if n in marks)
+        return {**entry, "kind": "report" if rendered else "open", "state": "rendered" if rendered else "analysis"}
+    return {**entry, "state": "not a run of the kit"}
+
+
+def runs_overview(root, now=None):
+    """One entry per folder in .agent-kit/runs (see run_entry), oldest first. Read-only; a missing folder gives [].
+    Behind a link nothing is read: every folder there is listed as unknown. Raises OSError when the runs folder is
+    there and cannot be read."""
+    base = root / KIT_DIR / "runs"
+    fd = open_runs(root)
+    try:
+        if fd is None:
+            names = sorted(p.name for p in base.iterdir() if p.is_dir() or p.is_symlink()) if base.is_dir() else []
+            return [{"name": n, "path": base / n, "kind": "unknown", "state": "behind a link", "bytes": 0, "days": 0.0,
+                     "id": None, "unreadable": False} for n in names]
+        rows = []
+        for n in sorted(os.listdir(fd)):                      # an entry that cannot be looked at raises: a folder
+            if stat.S_ISREG(os.stat(n, dir_fd=fd, follow_symlinks=False).st_mode):       # read in part is not empty
+                continue                                      # the folder's own .gitignore
+            rows.append({**run_entry(fd, n, now), "path": base / n})
+        return sorted(rows, key=lambda r: -r["days"])
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def remove_tree_at(parent_fd, name):
+    """Deletes the folder `name` inside the folder open as `parent_fd`, without ever following a link: a link found
+    inside is removed as a link, and a folder swapped for a link meanwhile stops the deletion with OSError. (The
+    descriptor form of shutil.rmtree, which takes dir_fd only from Python 3.11.)"""
+    fd = os.open(name, NOFOLLOW_DIR, dir_fd=parent_fd)
+    try:
+        with os.scandir(fd) as it:
+            entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in it]
+        for child, is_dir in entries:
+            if is_dir:
+                remove_tree_at(fd, child)
+            else:
+                os.unlink(child, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def runs_to_remove(runs, older_than_days, reports=False):
+    """The runs a cleanup may delete: finished ones (and, when asked, rendered Change Explorer reports) with no change
+    for `older_than_days`. Open runs, an analysis not rendered yet, runs waiting for or holding a human decision, and
+    folders the kit cannot read as a run of this checkout are never candidates."""
+    kinds = ("finished", "report") if reports else ("finished",)
+    return [r for r in runs if r["kind"] in kinds and r["days"] >= older_than_days]
+
+
+# File flags that make the system refuse an unlink whatever the permission bits say (macOS and the BSDs: `chflags
+# uchg`, `schg`, append-only, no-unlink). Linux keeps its `chattr +i` where stat does not show it: there a removal can
+# still stop halfway, and runs_delete reports it as failed.
+NO_UNLINK_FLAGS = 0
+for _flag in ("UF_IMMUTABLE", "SF_IMMUTABLE", "UF_APPEND", "SF_APPEND", "UF_NOUNLINK", "SF_NOUNLINK"):
+    NO_UNLINK_FLAGS |= getattr(stat, _flag, 0)
+
+
+def removable_at(parent_fd, name):
+    """Whether every folder of the tree `name` lets this process list and remove what it holds, and no file or folder
+    in it carries a flag that forbids removing it. Asked before anything is deleted: a tree with one locked,
+    unreadable or immutable piece would otherwise be deleted around it. A folder the walk cannot enter is an answer
+    too: no."""
+    try:
+        fd = os.open(name, NOFOLLOW_DIR, dir_fd=parent_fd)
+    except OSError:
+        return False
+    try:
+        if getattr(os.fstat(fd), "st_flags", 0) & NO_UNLINK_FLAGS:
+            return False
+        for _, dirs, files, dfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False, onerror=_stop):
+            if not os.access(".", os.R_OK | os.W_OK | os.X_OK, dir_fd=dfd):
+                return False
+            for n in (*dirs, *files):
+                if getattr(os.stat(n, dir_fd=dfd, follow_symlinks=False), "st_flags", 0) & NO_UNLINK_FLAGS:
+                    return False
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def runs_delete(root, chosen, older_than_days, reports=False):
+    """Deletes the chosen runs; returns (removed, kept, failed), the last two with the reason in `why`. A kept run
+    with `error` true is one the cleanup should have removed and could not (no permission): the caller must not
+    report success. Everything
+    goes through one descriptor of the checkout's own runs folder, so a path swapped for a link meanwhile cannot send
+    a deletion anywhere else. Each run is first moved aside under a name of this process, which takes it out of reach
+    of anything that writes to it by path; then it is read again. It is deleted only if it is the very folder that
+    was listed (same device and inode: another folder put under its name is not), still finished, still old, and
+    removable as a whole. Otherwise it is moved back and kept. `failed` is for a removal that started and could not
+    end: that run is left under its name with what remains, and is not reported as kept."""
+    fd = open_runs(root)
+    if fd is None:
+        return [], [{**r, "why": "the runs folder is not this checkout's own", "error": True} for r in chosen], []
+    removed, kept, failed = [], [], []
+    try:
+        for r in chosen:
+            name, parked = r["name"], f".removing-{os.getpid()}-{r['name']}"
+            try:
+                os.rename(name, parked, src_dir_fd=fd, dst_dir_fd=fd)
+            except FileNotFoundError:
+                kept.append({**r, "why": "it is gone"})
+                continue
+            except OSError as e:
+                kept.append({**r, "why": f"it cannot be moved out of the runs folder ({e.strerror or e}): is the "
+                                         "folder writable?", "error": True})
+                continue
+            fresh = run_entry(fd, parked, known_as=name)
+            unreadable = fresh["unreadable"]
+            why = (f"it cannot be read now, so it was neither judged nor touched: {fresh['state']}" if unreadable else
+                   "it is not the folder that was listed (another one was put under its name)"
+                   if not r.get("id") or fresh["id"] != r["id"] else
+                   "it changed after the listing (reopened, at the human gate, touched, or no longer a run)"
+                   if not runs_to_remove([fresh], older_than_days, reports) else
+                   "it cannot be removed whole: a folder inside it cannot be read or written"
+                   if not removable_at(fd, parked) else "")
+            if not why:
+                try:
+                    remove_tree_at(fd, parked)
+                    removed.append(r)
+                    continue
+                except OSError as e:
+                    failed.append({**r, "why": f"removed in part, then stopped: {e.strerror or e}"})
+            else:
+                kept.append({**r, "why": why, "error": unreadable or why.startswith("it cannot be removed whole")})
+            try:                                              # back to its name, unless something took the name
+                os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.rename(parked, name, src_dir_fd=fd, dst_dir_fd=fd)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    return removed, kept, failed
 
 
 # ------------------------------------------------------------------------------------------------- project profile
@@ -578,14 +855,62 @@ def shell_argv(cmd):
     return [bash, "-o", "pipefail", "-c", cmd] if bash else ["sh", "-c", cmd]
 
 
-def run_argv(argv, cwd, timeout, env=None):
-    """(exit code, last lines of output). Exit 124 on timeout."""
+KILL_GRACE = 2     # seconds between asking a timed-out command's processes to stop and killing them
+
+
+class TimedOut(int):
+    """The 124 the runner gives when it stopped a command at the time limit. A command that exits 124 by itself gets
+    a plain int, so a caller can tell "did not finish" from "ran and failed" (see timed_out)."""
+
+
+def timed_out(code):
+    return isinstance(code, TimedOut)
+
+
+def stop_group(proc):
+    """Stops a command started with start_new_session and everything it started: SIGTERM to its process group, then
+    SIGKILL to whatever is left after KILL_GRACE. Killing only the shell left its workers running, holding ports and
+    writing files after the runner had reported a timeout. A process that moved itself to another session is out of
+    reach."""
+    def signal_group(sig):
+        try:
+            os.killpg(proc.pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):      # nobody left in the group (macOS: EPERM for zombies only)
+            return False
+    if not hasattr(os, "killpg"):                           # no process groups here: the command itself is all we have
+        proc.kill()
+    else:
+        signal_group(signal.SIGTERM)
+        deadline = time.time() + KILL_GRACE
+        while time.time() < deadline:
+            proc.poll()                                     # reap the shell, so it does not count as still there
+            if not signal_group(0):
+                break
+            time.sleep(0.05)
+        signal_group(signal.SIGKILL)
     try:
-        r = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL, env=env)
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:      # something outside the group still holds the pipes: do not wait for it
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe:
+                pipe.close()
+
+
+def run_argv(argv, cwd, timeout, env=None):
+    """(exit code, last lines of output). On timeout the code is TimedOut(124), after the command's whole process
+    group was stopped."""
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace", stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        return 124, f"timed out after {timeout} s"
-    return r.returncode, "\n".join((r.stdout + r.stderr).strip().splitlines()[-25:])
+        stop_group(proc)
+        return TimedOut(124), f"timed out after {timeout} s"
+    except BaseException:                  # Ctrl-C does not reach a command in its own session: stop it here
+        stop_group(proc)
+        raise
+    return proc.returncode, "\n".join((out + err).strip().splitlines()[-25:])
 
 
 def run_shell(cmd, cwd, timeout, env=None):

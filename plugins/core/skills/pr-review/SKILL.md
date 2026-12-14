@@ -84,6 +84,9 @@ Read `round-N.verify.md` and handle every open item:
 - **Never delete a finding** from `findings.json` once it has been verified: the script flags any id that disappears.
   Its outcome goes in `status`. Withdrawing a finding the verifier confirmed is a discrepancy, and only the user can
   defer a confirmed finding whose priority is in `fix_priorities`.
+  A withdrawn or deferred finding in `fix_priorities` that the verifier only partly confirms comes back as a
+  discrepancy: correct it to what the verifier showed, or fix it. A verifier answer that says the priority is right and also
+  proposes another one counts as a disagreement.
 - **priority change proposed:** accept it, or keep yours and explain in `response`.
 - **missed P0/P1:** add it as a new finding (next free id) if it holds; if not, add it as `withdrawn` with your reason,
   so the verifier sees your answer.
@@ -109,6 +112,19 @@ Unslop what you tell the user. Do not post anything to the pull request unless t
 **Learnings:** if the repository has `.agent-kit/memory/`, record each confirmed P0 or P1 finding, and each item the
 user decided at the human gate, as a learning with the `project-memory` skill (`../project-memory/SKILL.md`), unless
 an active rule in `learnings.md` already covers it. Cite the run folder and finding id in `evidence`.
+
+**Old runs:** every run keeps its snapshots, diffs and logs in `.agent-kit/runs/`, and nothing deletes them.
+`pr_review.py runs` lists each folder with its age and size (pr-review, bug-fix and Change Explorer runs).
+`pr_review.py runs --delete` removes finished runs unchanged for 30 days (`--older-than DAYS`; `--reports` adds
+rendered Change Explorer reports). It never removes an open run, a human-gate run, an analysis without a
+`report.html` newer than it, a folder without a state, or anything that is or sits behind a link (a runs folder
+linked from another checkout is listed only; a run whose `state.json` is a link is unknown). A folder counts as
+a run only with the kit's own name and pieces (`pr-review-*` or `bugfix-*` with their state and private repository,
+`explorer-*` with its facts); notes that happen to hold a `state.json` are unknown and kept. Before deleting a run
+the command checks that all of it can go (every folder readable and writable, no immutable file on macOS/BSD); a
+run that fails the check is left whole. A removal that still stops halfway (a Linux `chattr +i` file, a disk error)
+is reported as `FAILED`, with what is left kept under the run's name. In both cases, and when the runs folder
+cannot be read or written, the command exits 1. It never touches `.agent-kit/memory/`. Show the user the preview and delete only when they ask.
 
 ## 6. Human gate
 After the third verification, if disagreements remain, stop changing code. Show the user every item in

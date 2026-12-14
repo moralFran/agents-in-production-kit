@@ -46,6 +46,79 @@ class BugFix(RepoCase):
         self.assertEqual(r.returncode, 5)
         self.assertIn("does not reproduce", r.stderr)
 
+    def start_in_process(self, test_cmd, run_isolated):
+        """bugfix.start() in this process, with the isolated runner replaced: a timeout without waiting for one."""
+        import argparse, importlib.util, os, sys
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("bugfix_under_test", BUGFIX)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(mod.xv, "run_isolated", run_isolated), \
+                mock.patch.object(sys, "stderr", new_callable=__import__("io").StringIO) as err:
+            with self.assertRaises(SystemExit) as stop:
+                mod.start(argparse.Namespace(host="claude", test_cmd=test_cmd, title="Hang"))
+        return stop.exception.code, err.getvalue(), mod
+
+    def test_a_test_that_times_out_is_not_a_reproduced_bug(self):
+        # exit 124 from the runner's own timeout used to be recorded as red: a stalled test, no failing assertion
+        self.write("test_refund.py", RED_TEST)
+        import sys
+        sys.path.insert(0, str(KIT / "plugins" / "core" / "lib"))
+        import xvendor as xv
+        code, err, mod = self.start_in_process(
+            "python3 test_refund.py", lambda *a, **k: (xv.TimedOut(124), "timed out after 300 s"))
+        self.assertEqual(code, 6, err)
+        self.assertIn("did not finish", err)
+        self.assertEqual(list((self.repo / ".agent-kit" / "runs").glob("bugfix-*")), [])       # no run, no red.txt
+        # a test command that itself exits 124 completed: it is a failure like any other
+        self.assertEqual(self.bf("start", "--host", "claude", "--test-cmd", "exit 124").returncode, 0)
+
+    def test_the_runner_marks_its_own_timeout(self):
+        import sys
+        sys.path.insert(0, str(KIT / "plugins" / "core" / "lib"))
+        import xvendor as xv
+        code, out = xv.run_shell("sleep 5", self.repo, 0.2)
+        self.assertTrue(xv.timed_out(code))
+        self.assertEqual(code, 124)
+        code, out = xv.run_shell("exit 124", self.repo, 30)
+        self.assertFalse(xv.timed_out(code))
+
+    def test_a_test_command_that_cannot_run_is_not_a_reproduced_bug(self):
+        self.write("test_refund.py", RED_TEST)
+        r = self.bf("start", "--host", "claude", "--test-cmd", "no-such-test-runner-xyz test_refund.py")
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assertIn("could not be run", r.stderr)
+        self.assertEqual(list((self.repo / ".agent-kit" / "runs").glob("bugfix-*")), [])
+
+    def test_files_the_tests_write_are_not_the_verifiers(self):
+        # the focused test and the suite used to run in the copy handed to the verifier: what they wrote landed in
+        # round-N.verifier-files.patch as if the verifier had written it
+        leftover = 'import pathlib\npathlib.Path("untracked-result.txt").write_text("made by the test")\n'
+        self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()
+                   .replace("python3 -c 'print(42)'", "python3 -c 'open(\\\"suite-result.txt\\\", \\\"w\\\").write(\\\"s\\\")'"))
+        self.git("commit", "-q", "-am", "a suite that leaves a file")
+        self.write("test_refund.py", leftover + RED_TEST)
+        r = self.bf("start", "--host", "claude", "--test-cmd", "python3 test_refund.py", "--title", "Refund sign")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.run = sorted((self.repo / ".agent-kit" / "runs").glob("bugfix-*"))[-1]
+        self.fix()
+        self.set_report(1, bug_report())
+        r = self.bf("verify")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("(exit 0)", (self.run / "suite.txt").read_text())
+        self.assertFalse((self.run / "round-1.verifier-files.patch").exists(),
+                         "files written by the tests were attributed to the verifier")
+        self.env["FAKE_WRITE_FILE"] = "1"
+        self.write("app.py", (self.repo / "app.py").read_text() + "\n# second pass\n")
+        self.set_report(2, bug_report())
+        r = self.bf("verify")
+        patch = (self.run / "round-2.verifier-files.patch").read_text()
+        self.assertIn("test_from_verifier.py", patch)
+        self.assertNotIn("untracked-result.txt", patch)
+        self.assertNotIn("suite-result.txt", patch)
+
     def test_start_needs_a_change(self):
         r = self.bf("start", "--host", "claude", "--test-cmd", "true")
         self.assertEqual(r.returncode, 2)

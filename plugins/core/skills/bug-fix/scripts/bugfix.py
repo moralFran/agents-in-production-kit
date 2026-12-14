@@ -14,7 +14,8 @@ live in a private repository inside the run folder, and commands run isolated, l
 What the other vendor judges: does the test reproduce the reported bug, and does the fix address its root cause?
 
 Exit codes: 0 accepted · 10 work left · 20 human gate (after 3 verifications) · 2 bad input · 3 no profile ·
-4 round limit reached · 5 the test passes before the fix (it does not reproduce the bug).
+4 round limit reached · 5 the test passes before the fix (it does not reproduce the bug) · 6 the test command gave no
+result before the fix (it timed out or could not be run), which is not a failing test.
 Run files under <repo>/.agent-kit/runs/bugfix-<slug>-<time>/ (the runs folder ignores itself): bug.md (by the author),
 red.txt, green.txt, suite.txt, test.diff, fix.diff, round-N.verify.json/.md, BUGFIX.md, HUMAN-GATE.md, state.json.
 """
@@ -34,7 +35,7 @@ import xvendor as xv  # noqa: E402
 xv.PROG = "bugfix"
 die, git = xv.die, xv.git
 MAX_ROUNDS = 3
-EXIT_OK, EXIT_WORK, EXIT_GATE, EXIT_LIMIT, EXIT_GREEN_BEFORE = 0, 10, 20, 4, 5
+EXIT_OK, EXIT_WORK, EXIT_GATE, EXIT_LIMIT, EXIT_GREEN_BEFORE, EXIT_NO_RESULT = 0, 10, 20, 4, 5, 6
 BUG_SECTIONS = ["Report", "Expected", "Actual", "Root cause", "Fix", "Test"]
 
 S = {"type": "string"}
@@ -92,6 +93,15 @@ def start(args):
     timeout = meta["timeout_minutes"] * 60
     with xv.copy_of(shadow, s_red, meta, root, prefix="bugfix-red-") as wt:
         code, out = xv.run_isolated(args.test_cmd, wt, meta, timeout, protect=[root])
+    # red means the test ran to the end and failed. A command stopped at the time limit, or one the shell could not
+    # start, proves nothing about the bug: recording it as red would accept any test that hangs or has a typo
+    no_result = (f"did not finish in {meta['timeout_minutes']} minutes" if xv.timed_out(code) else
+                 "could not be run (the shell did not find it or could not execute it)" if code in (126, 127) else "")
+    if no_result:
+        shutil.rmtree(d)
+        die(f"`{args.test_cmd}` {no_result}, so it did not fail: this is not a reproduced bug. A test for a hang needs "
+            f"its own short time limit and a failing assertion; otherwise fix the command, or raise "
+            f"`timeout_minutes` in the profile.\n{out}", EXIT_NO_RESULT)
     if code == 0:
         shutil.rmtree(d)
         die(f"`{args.test_cmd}` passes without the fix, so it does not reproduce the bug. Make the test fail for "
@@ -177,8 +187,8 @@ def verify(args):
         code, green_out = xv.run_isolated(st["test_cmd"], wt, meta, timeout, protect=[root])
         (d / "green.txt").write_text(f"$ {st['test_cmd']}\n(exit {code})\n{green_out}\n")
         if code != 0:
-            print(f"green: `{st['test_cmd']}` still fails after the fix (exit {code}); no verifier call, no round "
-                  f"used.\n{green_out}")
+            how = "did not finish in the time limit" if xv.timed_out(code) else f"still fails (exit {code})"
+            print(f"green: `{st['test_cmd']}` {how} after the fix; no verifier call, no round used.\n{green_out}")
             sys.exit(EXIT_WORK)
         suite_cmd = meta.get("test_command") or ""
         suite = "no test_command in the profile"
@@ -187,8 +197,12 @@ def verify(args):
             scode, sout = xv.run_isolated(suite_cmd, wt, meta, timeout, protect=[root])
             (d / "suite.txt").write_text(f"$ {suite_cmd}\n(exit {scode})\n{sout}\n")
             suite_failed = scode != 0
-            suite = f"`{suite_cmd}` {'passes' if not suite_failed else f'fails (exit {scode})'}"
-        (d / "fix.diff").write_bytes(shadow.patch(st["s_red"], s_fix))
+            suite = f"`{suite_cmd}` " + ("passes" if not suite_failed else "did not finish in the time limit"
+                                         if xv.timed_out(scode) else f"fails (exit {scode})")
+    (d / "fix.diff").write_bytes(shadow.patch(st["s_red"], s_fix))
+    # the verifier gets its own copy of the same snapshot: in the copy the tests ran in, what they wrote would land
+    # in its patch as if it had written it, and its own checks would start from the tests' leftovers
+    with xv.copy_of(shadow, s_fix, meta, root, prefix="bugfix-verify-") as wt:
         inp = wt / ".verify-input"
         inp.mkdir()
         for name in ("bug.md", "red.txt", "green.txt", "test.diff", "fix.diff"):

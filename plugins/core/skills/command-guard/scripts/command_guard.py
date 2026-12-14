@@ -511,7 +511,25 @@ def load_policy(root):
         unknown = set(r) - {"id", "command", "args", "flags", "without", "any", "reason"}
         if unknown:
             raise GuardError(f"{p}: rules[{i}] has unknown keys {sorted(unknown)}")
+        check_rule_types(r, f"{p}: rules[{i}]")
     return rules
+
+
+def check_rule_types(r, where):
+    """A condition of the wrong type is an error, never a guess: `"args": "push"` would be read letter by letter and
+    the rule would match nothing, so the command it was written to block would pass."""
+    text = lambda x: isinstance(x, str) and x != ""
+    globs = lambda x: text(x) or (isinstance(x, list) and x != [] and all(text(g) for g in x))
+    if "id" in r and not text(r["id"]):
+        raise GuardError(f"{where}.id must be a non-empty string")
+    if not globs(r["command"]):
+        raise GuardError(f"{where}.command must be a program name or a non-empty list of names")
+    if "args" in r and not (isinstance(r["args"], list) and r["args"] != [] and all(globs(a) for a in r["args"])):
+        raise GuardError(f"{where}.args must be a non-empty list, one entry per positional argument, each a pattern or a "
+                         'non-empty list of patterns (for one argument write ["push"], not "push")')
+    for key in ("flags", "without", "any"):
+        if key in r and not globs(r[key]):
+            raise GuardError(f"{where}.{key} must be a pattern or a non-empty list of patterns")
 
 
 def decide(rules, line):

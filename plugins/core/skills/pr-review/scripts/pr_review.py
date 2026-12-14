@@ -9,6 +9,7 @@ The user's repository is only read: snapshots live in a private repository insid
     pr_review.py verify [--run DIR]                         one verification round by the other vendor
     pr_review.py status [--run DIR]
     pr_review.py doctor --host claude|codex [--live] [--run-tests]   is this repository ready for a review?
+    pr_review.py runs [--older-than DAYS] [--reports] [--delete]     what the run folders cost; opt-in cleanup
 
 Exit codes: 0 agreed (done) · 10 work left for the author · 20 human gate · 2 bad input · 3 no project profile ·
 4 round limit already reached.
@@ -181,37 +182,82 @@ def build_prompt(round_no, verifier_name):
             "- Reply with the JSON report only.\n")
 
 
+def priority_dispute(f, v):
+    """The line for a priority the two models do not share, or None when they agree. The verifier answers twice
+    (`priority_ok` and `proposed_priority`); when the two answers contradict each other it has not agreed, so the
+    review stays open: an "ok" next to another priority used to end a review as agreed."""
+    ok, proposed, mine = v["priority_ok"], v["proposed_priority"], f["priority"]
+    if ok and proposed in ("", mine):
+        return None
+    if ok or proposed == mine:
+        return (f"{f['id']}: the verifier's priority answer contradicts itself (priority_ok is {str(ok).lower()}, yet "
+                f"it proposes {'the same ' + mine if proposed == mine else proposed + ' instead of ' + mine}); "
+                "treated as a disagreement until it is settled")
+    return f"{f['id']}: verifier proposes {proposed or 'another priority'} instead of {mine}"
+
+
+def answers_by_id(report):
+    """Finding id -> every verdict the verifier gave for it, in order. One verdict is an answer; two are none: taking
+    the last one made the order of the verifier's answers decide the review and what the summary said."""
+    by_id = {}
+    for v in (report or {}).get("findings", []):
+        by_id.setdefault(v["id"], []).append(v)
+    return by_id
+
+
 def evaluate(data, report, meta, known_ids=()):
     """Returns (discrepancies, pending, deferrals): lists of human-readable lines.
 
     A finding seen in an earlier round can never leave findings.json: it must stay, with its outcome as status.
     Withdrawn and deferred findings are verified too: withdrawing one the verifier confirms is a discrepancy, and
-    deferring a confirmed finding in fix_priorities is the user's call (human gate)."""
+    deferring a confirmed finding in fix_priorities is the user's call (human gate). A withdrawn or deferred finding
+    in fix_priorities that the verifier only partly confirms is a discrepancy (another round, then the user); refuted
+    and unverifiable ones end as the author left them. A priority dispute on a real problem is always a discrepancy."""
     disc, pending, deferrals = [], [], []
     current = {f["id"] for f in data["findings"]}
     for fid in sorted(set(known_ids) - current):
         disc.append(f"{fid}: was in an earlier round and is missing from findings.json; keep it, with status "
                     "fixed, withdrawn (reason in `response`) or deferred")
-    by_id = {v["id"]: v for v in report["findings"]}
+    by_id = answers_by_id(report)
+    for vid in sorted(set(by_id) - current - set(known_ids)):
+        disc.append(f"{vid}: the verifier reported on it, but it is not in findings.json")
     for f in data["findings"]:
-        v = by_id.get(f["id"])
-        if v is None:
+        answers = by_id.get(f["id"], [])
+        if not answers:
             disc.append(f"{f['id']}: the verifier did not report on it")
             continue
+        if len(answers) > 1:
+            disc.append(f"{f['id']}: the verifier reported on it {len(answers)} times "
+                        f"({', '.join(a['verdict'] + '/' + a['fix_status'] for a in answers)}); none of them counts")
+            continue
+        v = answers[0]
+        # confirmed and partial both mean a real problem. Its priority is settled before anything else, in every
+        # status: it decides whether the author may drop or defer the finding alone, so a dispute keeps the review open
+        confirmed, partial = v["verdict"] == "confirmed", v["verdict"] == "partial"
+        dispute = priority_dispute(f, v) if confirmed or partial else None
+        gated = f["priority"] in meta["fix_priorities"]
+        if dispute:
+            disc.append(dispute)
         if f["status"] == "withdrawn":
-            if v["verdict"] == "confirmed":
+            if confirmed:
                 disc.append(f"{f['id']}: withdrawn by the author, but the verifier confirms it")
+            elif partial and (gated or dispute):
+                disc.append(f"{f['id']}: withdrawn by the author, but the verifier says partial: part of it is real; "
+                            "correct the finding to what it showed, or fix it")
             continue
         if f["status"] == "deferred":
-            if v["verdict"] == "confirmed" and f["priority"] in meta["fix_priorities"]:
+            if partial and (gated or dispute):
+                # a real problem, narrower than written: it cannot end deferred with nobody asked. The author corrects
+                # the finding (or fixes it); once it is confirmed, deferring it is the user's call
+                disc.append(f"{f['id']}: deferred {f['priority']}, but the verifier says partial: correct the finding "
+                            "to what it showed, or fix it"
+                            + (f"; only the user can defer a confirmed {f['priority']}" if gated else ""))
+            if confirmed and gated:
                 deferrals.append(f"{f['id']}: confirmed {f['priority']} deferred by the author; only the user can "
                                  f"defer a {f['priority']} (reason given: {f['response'] or 'none'})")
             continue
-        if v["verdict"] != "confirmed":
+        if not confirmed:
             disc.append(f"{f['id']}: verifier says {v['verdict']}")
-        elif not v["priority_ok"]:
-            disc.append(f"{f['id']}: verifier proposes {v['proposed_priority'] or 'another priority'} "
-                        f"instead of {f['priority']}")
         if f["status"] == "fixed" and v["fix_status"] != "verified":
             disc.append(f"{f['id']}: fix is {v['fix_status']}")
         if v["verdict"] == "confirmed" and f["status"] == "open" and f["priority"] in meta["fix_priorities"]:
@@ -247,7 +293,7 @@ def render_summary(d, st, data, report, disc, pending, shadow):
     cell = xv.cell
     status = {"agreed": "Agreed: done", "work": f"In progress (after round {st['round']})",
               "human_gate": "Needs a human decision"}[st["status"]]
-    verdicts = {v["id"]: v for v in report["findings"]} if report else {}
+    verdicts = answers_by_id(report)
     s0, sn = st["snapshots"][0], st["snapshots"][-1]
     stat = shadow.stat(s0, sn) if s0 != sn else ""
     lines = [f"# PR review · {st['branch']} vs {st['base']}", "",
@@ -257,9 +303,11 @@ def render_summary(d, st, data, report, disc, pending, shadow):
              "## Findings", "", "| ID | Priority | Axis | Title | Status | Verifier | Fix check |",
              "|---|---|---|---|---|---|---|"]
     for f in data["findings"]:
-        v = verdicts.get(f["id"], {})
+        answers = verdicts.get(f["id"], [])
+        shown = lambda key: ("—" if not answers else answers[0][key] if len(answers) == 1
+                             else "conflicting: " + " / ".join(a[key] for a in answers))
         lines.append(f"| {f['id']} | {f['priority']} | {f['axis']} | {cell(f['title'])} | {f['status']} | "
-                     f"{v.get('verdict', '—')} | {v.get('fix_status', '—')} |")
+                     f"{shown('verdict')} | {shown('fix_status')} |")
     lines += ["", "## Open items"] + ([f"- {x}" for x in disc + pending] or ["- none"])
     if stat:
         lines += ["", "## Code changed by the review fixes (not committed by this tool)", "", "```", stat, "```"]
@@ -473,6 +521,52 @@ def status(args):
     print(f"run: {d}")
 
 
+def runs(args):
+    """Size and age of every folder in .agent-kit/runs (pr-review, bug-fix and Change Explorer runs), and the cleanup
+    of the finished ones. Without --delete nothing is removed: the same table is the preview."""
+    root = xv.repo_root()
+    try:
+        rows = xv.runs_overview(root)
+        base, owned = xv.runs_owned(root)
+    except OSError as e:                      # there and unreadable is not the same as empty
+        die(f"cannot read .agent-kit/runs ({e.strerror or e}): nothing was listed and nothing was deleted", 1)
+    if not rows:
+        print("no run folders in .agent-kit/runs")
+        return
+    if not owned:
+        print(f".agent-kit/runs is a link to {base.resolve()}: those runs belong to that place. They are listed "
+              "here and never cleaned from this checkout; run the cleanup in the checkout that owns them.")
+    mb = lambda n: f"{n / 1e6:.1f} MB"
+    chosen = xv.runs_to_remove(rows, args.older_than, args.reports)
+    names = {r["name"] for r in chosen}
+    print(f"{'run':<48} {'kind':<11} {'age':>6} {'size':>10}")
+    for r in rows:
+        mark = "  <- remove" if r["name"] in names else f"  ({r['state']})" if r["kind"] == "unknown" and r["state"] else ""
+        print(f"{r['name']:<48} {r['kind']:<11} {int(r['days']):>4} d {mb(r['bytes']):>10}{mark}")
+    print(f"total: {len(rows)} folder(s), {mb(sum(r['bytes'] for r in rows))}")
+    what = f"{len(chosen)} finished run(s){' and report(s)' if args.reports else ''} unchanged for {args.older_than} day(s) or more"
+    unread = [r for r in rows if r.get("unreadable")]     # not judged: the listing is incomplete, and that is an error
+    for r in unread:
+        print(f"cannot read {r['name']}: {r['state']}. It was not judged and is never deleted like this.")
+    if not args.delete:
+        print(f"preview: {what}, {mb(sum(r['bytes'] for r in chosen))}; nothing was deleted. Add --delete to remove "
+              "them. Open runs, human-gate runs, an analysis not rendered yet and folders without a state are always kept.")
+        if unread:
+            sys.exit(1)
+        return
+    try:
+        removed, kept, failed = xv.runs_delete(root, chosen, args.older_than, args.reports)
+    except OSError as e:
+        die(f"cannot read .agent-kit/runs ({e.strerror or e}): the cleanup stopped; list the runs again", 1)
+    print(f"removed {len(removed)} run(s), {mb(sum(r['bytes'] for r in removed))} ({what}).")
+    for r in kept:
+        print(f"{'not removed' if r.get('error') else 'kept'} {r['name']}: {r['why']}")
+    for r in failed:
+        print(f"FAILED {r['name']}: {r['why']}. What is left of it is still in .agent-kit/runs/{r['name']}.")
+    if failed or unread or any(r.get("error") for r in kept):
+        sys.exit(1)                           # asked to remove and could not: never a success for whoever automates this
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -488,8 +582,14 @@ def main():
     dr.add_argument("--base", help="the branch to review against, when it cannot be found on its own")
     dr.add_argument("--live", action="store_true", help="make one tiny real call to the verifier")
     dr.add_argument("--run-tests", action="store_true", help="run the profile's test_command")
+    rn = sub.add_parser("runs")
+    rn.add_argument("--older-than", type=int, default=30, metavar="DAYS", help="age a finished run needs (default 30)")
+    rn.add_argument("--reports", action="store_true", help="also Change Explorer reports of that age")
+    rn.add_argument("--delete", action="store_true", help="remove them; without it, only the preview")
     args = ap.parse_args()
-    {"start": start, "verify": verify, "status": status, "doctor": doctor}[args.cmd](args)
+    if args.cmd == "runs" and args.older_than < 0:
+        die("--older-than needs 0 or more days")
+    {"start": start, "verify": verify, "status": status, "doctor": doctor, "runs": runs}[args.cmd](args)
 
 
 if __name__ == "__main__":

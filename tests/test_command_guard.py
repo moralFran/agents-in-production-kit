@@ -153,6 +153,24 @@ class Guard(RepoCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("unknown keys", r.stderr)
 
+    def test_a_condition_of_the_wrong_type_is_rejected_not_misread(self):
+        # "args": "push" used to load and be read letter by letter, so the rule matched nothing and `git push` passed
+        ok = {"command": "git", "reason": "r"}
+        bad = [("args", "push"), ("args", []), ("args", [["push"], 3]), ("args", [[]]), ("args", [""]), ("flags", 5),
+               ("flags", ["-D", None]), ("without", {"x": 1}), ("any", [["deploy"]]), ("any", ""), ("command", []),
+               ("command", ["git", 1]), ("command", ""), ("id", 7)]
+        for key, value in bad:
+            self.write(".agent-kit/guard.json", json.dumps({"rules": [dict(ok), {**ok, key: value}]}))
+            r = self.check("git push")
+            self.assertEqual(r.returncode, 2, f"{key}={value!r} was accepted: {r.stdout}{r.stderr}")
+            self.assertIn(f"rules[1].{key}", r.stderr)
+            h, out = self.hook({"tool_name": "Bash", "cwd": str(self.repo), "tool_input": {"command": "ls"}})
+            self.assertEqual(h.returncode, 2, f"{key}={value!r}")
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+        for key, value in (("args", ["push"]), ("args", [["push", "pull"], "origin"]), ("flags", "-f"), ("any", ["push"])):
+            self.write(".agent-kit/guard.json", json.dumps({"rules": [{**ok, key: value}]}))
+            self.assertEqual(self.check("git push -f origin").returncode, 1, f"{key}={value!r} did not block")
+
     def test_without_blocks_a_command_that_lacks_the_required_option(self):
         policy = {"rules": [{"id": "wt-detached", "command": "git", "args": ["worktree", "add"],
                              "without": ["--detach", "-d"], "reason": "Detached worktrees only."}]}

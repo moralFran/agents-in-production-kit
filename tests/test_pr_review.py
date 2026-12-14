@@ -472,6 +472,186 @@ class Rounds(RepoCase):
         self.assertIn("only the user can defer a P1", gate)
         self.assertIn("need the user's decision", gate)
 
+    def test_a_deferred_finding_the_verifier_rates_differently_stays_open(self):
+        # the author defers a P3; the verifier confirms it and says it is a P1: not agreed, the priority is discussed
+        self.start()
+        self.write_findings([{**finding("F1", priority="P3", status="deferred"), "response": "cosmetic"}])
+        self.set_report(1, report([verdict("F1", priority_ok=False, proposed="P1")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F1: verifier proposes P1 instead of P3", r.stdout)
+        # the author accepts P1 and still defers: now it is the user's call
+        self.write_findings([{**finding("F1", priority="P1", status="deferred"), "response": "cosmetic"}])
+        self.set_report(2, report([verdict("F1")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 20, r.stdout)
+        self.assertIn("only the user can defer a P1", (self.run_dir() / "HUMAN-GATE.md").read_text())
+
+    def test_a_deferred_finding_partly_confirmed_at_another_priority_stays_open(self):
+        # "partial" still means there is a real problem: the verifier's P1 for a deferred P3 cannot end as agreed
+        self.start()
+        self.write_findings([{**finding("F1", priority="P3", status="deferred"), "response": "cosmetic"}])
+        self.set_report(1, report([verdict("F1", "partial", priority_ok=False, proposed="P1")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F1: verifier proposes P1 instead of P3", r.stdout)
+
+    def test_a_deferred_finding_the_verifier_refutes_needs_no_priority_talk(self):
+        self.start()
+        self.write_findings([{**finding("F1", priority="P3", status="deferred"), "response": "cosmetic"}])
+        self.set_report(1, report([verdict("F1", "refuted", priority_ok=False, proposed="P1")]))
+        self.assertEqual(self.pr("verify").returncode, 0)
+
+    def test_a_priority_answer_that_contradicts_itself_counts_as_a_disagreement(self):
+        # the verifier answers twice (priority_ok, proposed_priority); "ok" next to another priority is not agreement
+        cases = [("deferred", verdict("F1", priority_ok=True, proposed="P1"), "yet it proposes P1 instead of P3"),
+                 ("open", verdict("F1", priority_ok=True, proposed="P1"), "yet it proposes P1 instead of P3"),
+                 ("deferred", verdict("F1", "partial", priority_ok=True, proposed="P0"), "yet it proposes P0"),
+                 ("open", verdict("F1", priority_ok=False, proposed="P3"), "yet it proposes the same P3")]
+        for status, v, text in cases:
+            with self.subTest(status=status, v=v):
+                self.setUp()
+                self.start()
+                self.write_findings([{**finding("F1", priority="P3", status=status), "response": "cosmetic"}])
+                self.set_report(1, report([v]))
+                r = self.pr("verify")
+                self.assertEqual(r.returncode, 10, r.stdout)
+                self.assertIn("F1: the verifier's priority answer contradicts itself", r.stdout)
+                self.assertIn(text, r.stdout)
+                self.doCleanups()
+
+    def test_a_proposed_priority_equal_to_the_authors_is_agreement(self):
+        self.start()
+        self.write_findings([{**finding("F1", priority="P3", status="deferred"), "response": "cosmetic"}])
+        self.set_report(1, report([verdict("F1", priority_ok=True, proposed="P3")]))
+        self.assertEqual(self.pr("verify").returncode, 0)
+
+    def test_a_deferred_p1_only_partly_confirmed_gets_another_round_then_the_user(self):
+        # partial + same priority used to end as agreed: a real P1, narrower than written, deferred with nobody asked
+        self.start()
+        self.write_findings([{**finding("F1", priority="P1", status="deferred"), "response": "later"}])
+        self.set_report(1, report([verdict("F1", "partial")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F1: deferred P1, but the verifier says partial", r.stdout)
+        # the author corrects the finding to what the verifier showed and still defers it: now the user decides
+        self.set_report(2, report([verdict("F1")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 20, r.stdout)
+        self.assertIn("only the user can defer a P1", (self.run_dir() / "HUMAN-GATE.md").read_text())
+
+    def test_a_deferred_finding_not_confirmed_ends_when_nothing_is_at_stake(self):
+        # refuted and unverifiable keep the rule they had; so does a partial P3, which the author may defer alone
+        for priority, v in (("P1", "refuted"), ("P1", "unverifiable"), ("P3", "partial")):
+            with self.subTest(priority=priority, verdict=v):
+                self.setUp()
+                self.start()
+                self.write_findings([{**finding("F1", priority=priority, status="deferred"), "response": "later"}])
+                self.set_report(1, report([verdict("F1", v)]))
+                self.assertEqual(self.pr("verify").returncode, 0)
+                self.doCleanups()
+
+    def test_withdrawing_a_partly_confirmed_p1_does_not_end_the_review(self):
+        # deferred -> another round -> the author just withdraws it, the verifier still says part of it is real
+        self.start()
+        self.write_findings([{**finding("F1", priority="P1", status="deferred"), "response": "later"}])
+        self.set_report(1, report([verdict("F1", "partial")]))
+        self.assertEqual(self.pr("verify").returncode, 10)
+        self.write_findings([{**finding("F1", priority="P1", status="withdrawn"), "response": "not real"}])
+        self.set_report(2, report([verdict("F1", "partial")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F1: withdrawn by the author, but the verifier says partial", r.stdout)
+        self.set_report(3, report([verdict("F1", "partial")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 20, r.stdout)
+        self.assertIn("withdrawn by the author, but the verifier says partial",
+                      (self.run_dir() / "HUMAN-GATE.md").read_text())
+
+    def test_withdrawn_findings_by_verdict_and_priority(self):
+        cases = [("P3", verdict("F1", "partial"), 0, None),                      # a partly real P3 may be dropped
+                 ("P3", verdict("F1", "partial", priority_ok=False, proposed="P1"), 10, "verifier proposes P1"),
+                 ("P3", verdict("F1", "partial", priority_ok=True, proposed="P0"), 10, "contradicts itself"),
+                 ("P2", verdict("F1", "partial"), 10, "the verifier says partial"),
+                 ("P1", verdict("F1", "refuted"), 0, None),
+                 ("P1", verdict("F1", "unverifiable"), 0, None)]
+        for priority, v, code, text in cases:
+            with self.subTest(priority=priority, v=v):
+                self.setUp()
+                self.start()
+                self.write_findings([{**finding("F1", priority=priority, status="withdrawn"), "response": "no"}])
+                self.set_report(1, report([v]))
+                r = self.pr("verify")
+                self.assertEqual(r.returncode, code, r.stdout)
+                if text:
+                    self.assertIn(text, r.stdout)
+                self.doCleanups()
+
+    def test_the_human_gate_names_both_the_verdict_and_the_priority_dispute(self):
+        self.start()
+        self.write_findings([finding("F1", priority="P3")])
+        for n in (1, 2, 3):
+            self.set_report(n, report([verdict("F1", "partial", priority_ok=True, proposed="P1")]))
+            r = self.pr("verify")
+        self.assertEqual(r.returncode, 20, r.stdout)
+        gate = (self.run_dir() / "HUMAN-GATE.md").read_text()
+        self.assertIn("F1: verifier says partial", gate)
+        self.assertIn("yet it proposes P1 instead of P3", gate)
+
+    def test_a_deferred_p3_partly_confirmed_at_another_priority_reports_the_verdict_too(self):
+        self.start()
+        self.write_findings([{**finding("F1", priority="P3", status="deferred"), "response": "cosmetic"}])
+        self.set_report(1, report([verdict("F1", "partial", priority_ok=True, proposed="P1")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F1: deferred P3, but the verifier says partial", r.stdout)
+        self.assertIn("yet it proposes P1 instead of P3", r.stdout)
+        self.assertNotIn("only the user can defer a confirmed P3", r.stdout)     # the author may defer a P3 alone
+
+    def test_two_verdicts_for_one_finding_are_never_an_agreement(self):
+        # the last verdict used to win, so the order of the verifier's answers decided the review
+        cases = [("withdrawn", [], verdict("F1", "partial"), verdict("F1", "refuted")),
+                 ("fixed", ["app.py"], verdict("F1", fix_status="incomplete"), verdict("F1", fix_status="verified"))]
+        for status, files, one, two in cases:
+            for pair in ([one, two], [two, one]):
+                with self.subTest(status=status, pair=pair):
+                    self.setUp()
+                    self.start()
+                    self.write_findings([{**finding("F1", status=status, fix_files=files), "response": "r"}])
+                    self.set_report(1, report(pair))
+                    r = self.pr("verify")
+                    self.assertEqual(r.returncode, 10, r.stdout)
+                    self.assertIn("F1: the verifier reported on it 2 times", r.stdout)
+                    self.doCleanups()
+
+    def test_the_summary_shows_two_verdicts_as_conflicting_not_the_last_one(self):
+        for order in (("incomplete", "verified"), ("verified", "incomplete")):
+            with self.subTest(order=order):
+                self.setUp()
+                self.start()
+                self.write_findings([finding("F1", status="fixed", fix_files=["app.py"])])
+                self.set_report(1, report([verdict("F1", fix_status=x) for x in order]))
+                self.assertEqual(self.pr("verify").returncode, 10)
+                row = next(l for l in (self.run_dir() / "PR-REVIEW.md").read_text().splitlines() if l.startswith("| F1 "))
+                self.assertIn(f"| conflicting: confirmed / confirmed | conflicting: {order[0]} / {order[1]} |", row)
+                self.doCleanups()
+
+    def test_a_verdict_for_a_finding_that_does_not_exist_is_a_discrepancy(self):
+        self.start()
+        self.write_findings([finding("F1", priority="P3")])
+        self.set_report(1, report([verdict("F1"), verdict("F9")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F9: the verifier reported on it, but it is not in findings.json", r.stdout)
+
+    def test_a_deferred_p1_the_verifier_rates_lower_is_discussed_before_the_gate(self):
+        self.start()
+        self.write_findings([{**finding("F1", priority="P1", status="deferred"), "response": "later"}])
+        self.set_report(1, report([verdict("F1", priority_ok=False, proposed="P3")]))
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("F1: verifier proposes P3 instead of P1", r.stdout)
+
     def test_a_profile_changed_by_the_reviewed_commits_is_not_used(self):
         self.write(".agent-kit/project.md", PROFILE.replace(
             "language: en", "language: en\nsetup_command: mkdir -p build && touch build/setup-ran"))
@@ -859,9 +1039,420 @@ class Isolation(RepoCase):
         self.assertTrue(target.exists())
 
 
+class Timeout(RepoCase):
+    def test_a_timeout_stops_the_processes_the_command_started(self):
+        # the shell used to be killed alone: a worker it had started went on running and writing after "timed out"
+        marker = self.tmp / "late.txt"
+        t0 = time.time()
+        code, out = xv.run_shell(f"(sleep 1.2; echo late > '{marker}') & wait", self.repo, 0.3)
+        self.assertEqual(code, 124, out)
+        self.assertIn("timed out", out)
+        self.assertLess(time.time() - t0, 1.1)
+        time.sleep(1.4)
+        self.assertFalse(marker.exists(), "a child of the timed-out command kept running")
+
+    def test_a_worker_that_ignores_the_first_signal_is_killed(self):
+        real = xv.KILL_GRACE
+        self.addCleanup(setattr, xv, "KILL_GRACE", real)
+        xv.KILL_GRACE = 0.3
+        marker = self.tmp / "late.txt"
+        started = self.tmp / "started"
+        script = f"trap '' TERM; touch '{started}'; sleep 1.2; echo late > '{marker}'"
+        code, out = xv.run_shell(f"bash -c \"{script}\" & wait", self.repo, 0.4)
+        self.assertEqual(code, 124, out)
+        self.assertTrue(started.exists(), "the worker never started, so the test proves nothing")
+        time.sleep(1.4)
+        self.assertFalse(marker.exists(), "a worker that ignores SIGTERM outlived the timeout")
+
+    def test_a_command_inside_the_time_limit_is_unchanged(self):
+        code, out = xv.run_shell("echo one; echo two >&2; exit 3", self.repo, 30)
+        self.assertEqual((code, sorted(out.splitlines())), (3, ["one", "two"]))
+
+
 class IsolationInSharedTemp(Isolation):
     """The same checks with the user's checkout under the shared temp folder, which every process can write to."""
     base_dir = f"{SHARED_TMP}/agent-kit-tests"
+
+
+class Runs(RepoCase):
+    """`pr_review.py runs`: what the run folders cost, and an opt-in cleanup of the finished ones."""
+
+    STATE = {"pr-review": {"host": "claude", "verifier": "codex", "branch": "feature/x", "base": "main",
+                           "snapshots": ["a1"], "round": 1},
+             "bugfix": {"host": "claude", "verifier": "codex", "test_cmd": "true", "head": "a1", "s_red": "b2",
+                        "snapshots": [], "round": 1}}
+    FACTS = {"repo": "repo", "title": "t", "label": "l", "kind": "branch", "base": "main", "head": "a1",
+             "generated": "2026-01-01 00:00 +0000", "commits": [], "files": [], "deps": {"nodes": [], "edges": []},
+             "tests": []}
+
+    def make(self, name, state=None, days=0, extra=None):
+        """A run folder as the kit writes it: the state of its kind, the private repository, the explorer's facts."""
+        d = self.repo / ".agent-kit" / "runs" / name
+        (d / "shadow.git").mkdir(parents=True)
+        (d / "shadow.git" / "pack").write_bytes(b"x" * 4096)
+        if state:
+            kind = "bugfix" if name.startswith("bugfix-") else "pr-review"
+            (d / "state.json").write_text(json.dumps({**self.STATE[kind], "status": state}))
+        for rel in extra or ():
+            (d / rel).write_text(json.dumps(self.FACTS) if rel == "facts.json" else "x")
+        old = time.time() - days * 86400
+        for f in [*d.rglob("*"), d]:
+            os.utime(f, (old, old))
+        return d
+
+    def setUp(self):
+        super().setUp()
+        self.done_old = self.make("pr-review-20260101-000000", "agreed", 90)
+        self.fixed_old = self.make("bugfix-x-20260101-000000", "accepted", 45)
+        self.done_new = self.make("pr-review-20261201-000000", "agreed", 3)
+        self.open_old = self.make("pr-review-20260201-000000", "work", 90)
+        self.red_old = self.make("bugfix-y-20260201-000000", "red", 90)
+        self.gate_old = self.make("pr-review-20260301-000000", "human_gate", 90, ["HUMAN-GATE.md"])
+        self.unknown_old = self.make("local-review-20260101", None, 90)
+        self.report_old = self.make("explorer-x-20260101-000000", None, 90, ["facts.json", "report.html"])
+        self.analysis_old = self.make("explorer-y-20260101-000000", None, 90, ["facts.json"])   # render not run yet
+        self.archive = self.repo / ".agent-kit" / "memory" / "archive" / "2026-W01.md"
+        self.archive.parent.mkdir(parents=True)
+        self.archive.write_text("old lessons\n")
+        self.all = [self.done_old, self.fixed_old, self.done_new, self.open_old, self.red_old, self.gate_old,
+                    self.unknown_old, self.report_old, self.analysis_old]
+
+    def test_the_report_deletes_nothing(self):
+        for args in ((), ("--older-than", "0"), ("--reports",)):
+            r = self.pr("runs", *args)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(all(d.exists() for d in self.all), f"`runs {' '.join(args)}` deleted a folder")
+        r = self.pr("runs")
+        for d in self.all:
+            self.assertIn(d.name, r.stdout)
+        self.assertIn("2 finished run(s)", r.stdout)
+        self.assertRegex(r.stdout, rf"{self.analysis_old.name}\s+open")
+        self.assertRegex(r.stdout, rf"{self.report_old.name}\s+report")
+        self.assertIn("nothing was deleted", r.stdout)
+
+    def test_delete_removes_only_finished_runs_past_the_age(self):
+        r = self.pr("runs", "--delete")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([d.exists() for d in self.all], [False, False, True, True, True, True, True, True, True],
+                         r.stdout)
+        self.assertTrue(self.archive.exists())
+        self.assertIn("removed 2 run(s)", r.stdout)
+
+    def test_age_and_reports_are_choices(self):
+        self.pr("runs", "--delete", "--older-than", "60")
+        self.assertEqual([self.done_old.exists(), self.fixed_old.exists()], [False, True])
+        self.pr("runs", "--delete", "--older-than", "0", "--reports")
+        # a Change Explorer run is a report only once report.html exists: facts.json is its first step, not its end
+        self.assertEqual([d.exists() for d in self.all], [False, False, False, True, True, True, True, False, True])
+
+    def test_a_link_in_the_runs_folder_is_never_followed(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "state.json").write_text(json.dumps({"status": "agreed"}))
+        (outside / "keep.txt").write_text("x")
+        old = time.time() - 90 * 86400
+        os.utime(outside / "state.json", (old, old))
+        link = self.repo / ".agent-kit" / "runs" / "pr-review-20260101-linked"
+        link.symlink_to(outside, target_is_directory=True)
+        self.pr("runs", "--delete", "--older-than", "0")
+        self.assertTrue((outside / "keep.txt").exists() and link.is_symlink())
+
+    def test_a_runs_folder_that_is_a_link_is_another_checkouts_and_is_never_cleaned(self):
+        other = self.tmp / "other-repo" / ".agent-kit"
+        other.mkdir(parents=True)
+        shutil.move(str(self.repo / ".agent-kit" / "runs"), str(other / "runs"))        # the runs are the other repo's
+        theirs = other / "runs" / self.done_old.name
+        for link_kit_dir in (False, True):
+            with self.subTest(link_kit_dir=link_kit_dir):
+                mine = self.repo / ".agent-kit"
+                if link_kit_dir:
+                    (mine / "runs").unlink()
+                    shutil.move(str(mine), str(self.tmp / "kit-dir-aside"))
+                    mine.symlink_to(other, target_is_directory=True)
+                else:
+                    (mine / "runs").symlink_to(other / "runs", target_is_directory=True)
+                r = self.pr("runs", "--delete", "--older-than", "0", "--reports")
+                self.assertTrue(theirs.exists(), f"a run of another repository was deleted: {r.stdout}{r.stderr}")
+                self.assertEqual(len(list((other / "runs").iterdir())), len(self.all), r.stdout)     # every run
+                self.assertIn("link", r.stdout + r.stderr)
+
+    def test_a_run_that_changed_after_the_listing_is_kept(self):
+        rows = xv.runs_overview(self.repo)
+        chosen = xv.runs_to_remove(rows, 30)
+        self.assertEqual(sorted(r["name"] for r in chosen), sorted([self.done_old.name, self.fixed_old.name]))
+        state = self.done_old / "state.json"                       # a verify round ends at the human gate meanwhile
+        stamp = state.stat().st_mtime
+        state.write_text(json.dumps({**self.STATE["pr-review"], "status": "human_gate"}))
+        os.utime(state, (stamp, stamp))
+        os.utime(self.done_old, (stamp, stamp))
+        removed, kept, _ = xv.runs_delete(self.repo, chosen, 30)
+        self.assertTrue(self.done_old.exists(), "a run that reached the human gate during the cleanup was deleted")
+        self.assertEqual(([r["name"] for r in removed], [r["name"] for r in kept]),
+                         ([self.fixed_old.name], [self.done_old.name]))
+
+    def test_a_recent_change_inside_a_subfolder_counts_for_the_age(self):
+        (self.done_old / "shadow.git" / "pack").unlink()         # only the folder's own time says something happened
+        r = self.pr("runs", "--delete")
+        self.assertTrue(self.done_old.exists(), r.stdout)
+        self.assertFalse(self.fixed_old.exists())
+
+    def test_a_state_file_that_is_a_link_says_nothing_about_the_run(self):
+        # an open local run whose state.json points at a finished run's file is not finished
+        (self.open_old / "state.json").unlink()
+        (self.open_old / "state.json").symlink_to(self.done_new / "state.json")
+        old = time.time() - 90 * 86400
+        os.utime(self.open_old / "state.json", (old, old), follow_symlinks=False)
+        os.utime(self.open_old, (old, old))
+        r = self.pr("runs", "--delete")
+        self.assertTrue(self.open_old.exists(), f"a run was deleted on the word of a linked state.json: {r.stdout}")
+        self.assertRegex(r.stdout, rf"{self.open_old.name}\s+unknown")
+        for marker in ("facts.json", "report.html"):
+            (self.report_old / marker).unlink()
+            (self.report_old / marker).symlink_to(self.done_new / "state.json")
+        self.pr("runs", "--delete", "--older-than", "0", "--reports")
+        self.assertTrue(self.report_old.exists())
+
+    def test_an_analysis_changed_after_its_report_is_not_a_finished_report(self):
+        old = time.time() - 90 * 86400
+        (self.report_old / "analysis.json").write_text("{}")
+        for name, t in (("analysis.json", old + 60), ("report.html", old), ("facts.json", old - 60)):
+            os.utime(self.report_old / name, (t, t))
+        os.utime(self.report_old, (old + 60, old + 60))
+        r = self.pr("runs", "--delete", "--reports")
+        self.assertTrue(self.report_old.exists(), f"an analysis newer than its report was deleted: {r.stdout}")
+        self.assertRegex(r.stdout, rf"{self.report_old.name}\s+open")
+        os.utime(self.report_old / "report.html", (old + 120, old + 120))           # rendered again: finished
+        self.pr("runs", "--delete", "--reports")
+        self.assertFalse(self.report_old.exists())
+
+    def test_the_runs_folder_swapped_for_a_link_during_the_cleanup_harms_nobody(self):
+        other = self.tmp / "other-repo" / ".agent-kit" / "runs"
+        theirs = other / self.fixed_old.name                    # same name as a run this cleanup is about to delete
+        shutil.copytree(self.fixed_old, theirs)
+        chosen = sorted(xv.runs_to_remove(xv.runs_overview(self.repo), 30), key=lambda r: r["name"], reverse=True)
+        self.assertEqual([r["name"] for r in chosen], [self.done_old.name, self.fixed_old.name])
+        real, mine = xv.remove_tree_at, self.repo / ".agent-kit" / "runs"
+
+        def swap_after_the_first(*a, **k):
+            real(*a, **k)
+            if not mine.is_symlink():
+                mine.rename(mine.with_name("runs-aside"))
+                mine.symlink_to(other, target_is_directory=True)
+        self.addCleanup(setattr, xv, "remove_tree_at", real)
+        xv.remove_tree_at = swap_after_the_first
+        removed, kept, _ = xv.runs_delete(self.repo, chosen, 30)
+        xv.remove_tree_at = real
+        self.assertEqual(len(removed), 2)                       # both were this checkout's: the held folder, not the path
+        aside = mine.with_name("runs-aside")
+        self.assertFalse((aside / self.done_old.name).exists() or (aside / self.fixed_old.name).exists())
+        self.assertTrue((aside / self.open_old.name).exists())
+        self.assertTrue(theirs.exists() and (theirs / "state.json").exists(),
+                        "a run of another directory was deleted after the runs folder was swapped for a link")
+
+    def test_a_run_folder_replaced_by_a_link_is_not_followed_by_the_delete(self):
+        outside = self.tmp / "outside-run"
+        shutil.copytree(self.done_old, outside)
+        chosen = xv.runs_to_remove(xv.runs_overview(self.repo), 30)
+        shutil.rmtree(self.done_old)
+        self.done_old.symlink_to(outside, target_is_directory=True)
+        removed, kept, _ = xv.runs_delete(self.repo, chosen, 30)
+        self.assertTrue((outside / "state.json").exists())
+        self.assertIn(self.done_old.name, [r["name"] for r in kept])
+
+    def test_a_folder_that_is_not_a_run_of_the_kit_is_never_deleted(self):
+        # a status word, or the explorer's file names, do not make a folder a run: the kit's own structure does
+        runs = self.repo / ".agent-kit" / "runs"
+        old = time.time() - 90 * 86400
+        cases = {"notes": {"state.json": json.dumps({"status": "accepted"})},
+                 "pr-review-notes": {"state.json": json.dumps({"status": "agreed"})},
+                 "pr-review-no-repository": {"state.json": json.dumps({**self.STATE["pr-review"], "status": "agreed"})},
+                 "bugfix-wrong-kind": {"state.json": json.dumps({**self.STATE["pr-review"], "status": "accepted"}),
+                                       "shadow.git/x": "x"},
+                 "my-report": {"facts.json": json.dumps(self.FACTS), "report.html": "<html>"},
+                 "explorer-notes": {"facts.json": "{}", "report.html": "<html>"},
+                 "explorer-broken": {"facts.json": "not json", "report.html": "<html>"}}
+        for name, files in cases.items():
+            for rel, text in files.items():
+                (runs / name / rel).parent.mkdir(parents=True, exist_ok=True)
+                (runs / name / rel).write_text(text)
+            for f in [*(runs / name).rglob("*"), runs / name]:
+                os.utime(f, (old, old))
+        r = self.pr("runs", "--delete", "--older-than", "0", "--reports")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in cases:
+            self.assertTrue((runs / name).exists(), f"{name} is not a run of the kit and was deleted")
+            self.assertRegex(r.stdout, rf"(?m)^{name}\s+unknown")
+
+    def test_a_folder_put_in_the_place_of_a_listed_run_is_not_deleted_for_it(self):
+        chosen = xv.runs_to_remove(xv.runs_overview(self.repo), 30)
+        aside = self.tmp / "the-listed-run"
+        shutil.move(str(self.done_old), str(aside))
+        other = self.make(self.done_old.name, "agreed", 90)            # same name, another folder, never listed
+        removed, kept, failed = xv.runs_delete(self.repo, chosen, 30)
+        self.assertTrue((other / "state.json").exists(), "a folder nobody selected was deleted under a listed name")
+        self.assertEqual(([r["name"] for r in removed], [r["name"] for r in kept], failed),
+                         ([self.fixed_old.name], [self.done_old.name], []))
+        self.assertIn("not the folder that was listed", kept[0]["why"])
+
+    def test_a_run_that_cannot_be_removed_whole_is_left_whole_and_reported(self):
+        locked = self.done_old / "shadow.git"
+        before = sorted(p.name for p in self.done_old.rglob("*"))
+        os.chmod(locked, 0o555)
+        self.addCleanup(lambda: locked.exists() and os.chmod(locked, 0o755))
+        r = self.pr("runs", "--delete")
+        os.chmod(locked, 0o755)
+        self.assertEqual(sorted(p.name for p in self.done_old.rglob("*")), before, "a run was deleted in part")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"not removed {self.done_old.name}", r.stdout)
+        self.assertNotIn(f"kept {self.done_old.name}", r.stdout)
+        self.assertFalse(self.fixed_old.exists())                      # the others still go
+        self.assertIn("removed 1 run(s)", r.stdout)
+
+    def test_a_removal_that_stops_halfway_is_a_failure_not_a_kept_run(self):
+        chosen = xv.runs_to_remove(xv.runs_overview(self.repo), 30)
+        real = xv.os.unlink
+        seen = []
+
+        def unlink_once(name, **k):                    # the first file goes, then the disk says no
+            if seen:
+                raise PermissionError(1, "Operation not permitted", name)
+            seen.append(name)
+            return real(name, **k)
+        self.addCleanup(setattr, xv.os, "unlink", real)
+        xv.os.unlink = unlink_once
+        removed, kept, failed = xv.runs_delete(self.repo, chosen, 30)
+        xv.os.unlink = real
+        self.assertEqual((removed, kept), ([], []))
+        self.assertEqual(len(failed), 2)
+        self.assertIn("removed in part", failed[0]["why"])
+        self.assertTrue(all((self.repo / ".agent-kit" / "runs" / f["name"]).is_dir() for f in failed))
+
+    def test_a_run_with_a_part_that_cannot_be_read_is_never_judged_or_deleted(self):
+        # an unreadable subfolder used to be skipped in silence: the age came from what was left, and the removal
+        # check passed, so the run was deleted around the folder it could not enter
+        (self.done_old / "shadow.git" / "objects").mkdir()
+        (self.done_old / "shadow.git" / "objects" / "recent").write_text("edited just now")
+        hidden = self.done_old / "shadow.git" / "objects"
+        before = sorted(str(p.relative_to(self.done_old)) for p in self.done_old.rglob("*"))
+        os.chmod(hidden, 0o000)
+        self.addCleanup(lambda: hidden.exists() and os.chmod(hidden, 0o755))
+        row = next(r for r in xv.runs_overview(self.repo) if r["name"] == self.done_old.name)
+        self.assertEqual((row["kind"], row["unreadable"]), ("unknown", True))
+        self.assertIn("a part of it cannot be read", row["state"])
+        fd = xv.open_runs(self.repo)
+        self.addCleanup(os.close, fd)
+        self.assertFalse(xv.removable_at(fd, self.done_old.name))
+        r = self.pr("runs", "--delete", "--older-than", "0")
+        os.chmod(hidden, 0o755)
+        self.assertEqual(sorted(str(p.relative_to(self.done_old)) for p in self.done_old.rglob("*")), before,
+                         f"a run with an unreadable folder was deleted in part: {r.stdout}")
+        self.assertRegex(r.stdout, rf"(?m)^{self.done_old.name}\s+unknown")
+
+    def test_a_runs_folder_that_cannot_be_written_is_an_error_not_a_quiet_nothing(self):
+        runs = self.repo / ".agent-kit" / "runs"
+        os.chmod(runs, 0o555)
+        self.addCleanup(os.chmod, runs, 0o755)
+        r = self.pr("runs", "--delete")
+        os.chmod(runs, 0o755)
+        self.assertTrue(self.done_old.exists() and self.fixed_old.exists())
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("removed 0 run(s)", r.stdout)
+        self.assertIn(f"not removed {self.done_old.name}", r.stdout)
+        gone = xv.runs_to_remove(xv.runs_overview(self.repo), 30)          # a run that is simply gone is no error
+        shutil.rmtree(self.done_old)
+        removed, kept, failed = xv.runs_delete(self.repo, gone, 30)
+        self.assertEqual(([k["name"] for k in kept], [k.get("error", False) for k in kept], failed),
+                         ([self.done_old.name], [False], []))
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "file flags are a macOS/BSD thing")
+    def test_a_run_with_an_immutable_file_is_left_whole(self):
+        # the permission bits say yes and the unlink says no: 52 of 54 items used to be gone before the error
+        (self.done_old / "PR-REVIEW.md").write_text("the review")
+        old = time.time() - 90 * 86400
+        for f in (self.done_old / "PR-REVIEW.md", self.done_old):
+            os.utime(f, (old, old))
+        before = sorted(str(p.relative_to(self.done_old)) for p in self.done_old.rglob("*"))
+        import stat as st
+        os.chflags(self.done_old / "PR-REVIEW.md", st.UF_IMMUTABLE)
+        self.addCleanup(lambda: (self.done_old / "PR-REVIEW.md").exists()
+                        and os.chflags(self.done_old / "PR-REVIEW.md", 0))
+        fd = xv.open_runs(self.repo)
+        self.addCleanup(os.close, fd)
+        self.assertFalse(xv.removable_at(fd, self.done_old.name))
+        r = self.pr("runs", "--delete")
+        os.chflags(self.done_old / "PR-REVIEW.md", 0)
+        self.assertEqual(sorted(str(p.relative_to(self.done_old)) for p in self.done_old.rglob("*")), before,
+                         f"a run with an immutable file was deleted in part: {r.stdout}")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn(f"not removed {self.done_old.name}", r.stdout)
+        row = next(x for x in xv.runs_overview(self.repo) if x["name"] == self.done_old.name)
+        self.assertEqual(row["kind"], "finished")                       # still the run it was, whole
+
+    def test_a_run_that_became_unreadable_after_the_listing_is_an_error(self):
+        chosen = xv.runs_to_remove(xv.runs_overview(self.repo), 30)
+        hidden = self.done_old / "shadow.git"
+        os.chmod(hidden, 0o000)
+        self.addCleanup(lambda: hidden.exists() and os.chmod(hidden, 0o755))
+        removed, kept, failed = xv.runs_delete(self.repo, chosen, 30)
+        os.chmod(hidden, 0o755)
+        mine = next(k for k in kept if k["name"] == self.done_old.name)
+        self.assertTrue(mine.get("error"), mine)
+        self.assertIn("cannot be read", mine["why"])
+        self.assertTrue((self.done_old / "state.json").exists())
+
+    def test_a_runs_folder_that_cannot_be_read_is_not_an_empty_one(self):
+        runs = self.repo / ".agent-kit" / "runs"
+        for mode in (0o444, 0o000):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(runs, mode)
+                self.addCleanup(os.chmod, runs, 0o755)
+                r = self.pr("runs")
+                d = self.pr("runs", "--delete")
+                os.chmod(runs, 0o755)
+                for res in (r, d):
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertNotIn("no run folders", res.stdout)
+                    self.assertIn("cannot read", res.stderr)
+                self.assertTrue(self.done_old.exists())
+
+    def test_anything_that_cannot_be_read_is_an_error_all_the_way_to_the_exit_code(self):
+        # the run folder itself, a folder inside it, its state file, the explorer's facts: before the runs are chosen
+        # (the listing is incomplete) and after (the cleanup could not judge one it had chosen)
+        targets = {"the run folder": lambda: self.done_old, "a folder inside": lambda: self.done_old / "shadow.git",
+                   "state.json": lambda: self.done_old / "state.json",
+                   "facts.json": lambda: self.report_old / "facts.json"}
+        for what, pick in targets.items():
+            run = self.report_old if what == "facts.json" else self.done_old
+            with self.subTest(what=what, when="before"):
+                target = pick()
+                mode = target.stat().st_mode & 0o777
+                os.chmod(target, 0o000)
+                self.addCleanup(lambda t=target, m=mode: t.exists() and os.chmod(t, m))
+                listed = self.pr("runs", "--reports")
+                cleaned = self.pr("runs", "--delete", "--reports", "--older-than", "9999")    # nothing is old enough
+                os.chmod(target, mode)
+                for r in (listed, cleaned):
+                    self.assertEqual(r.returncode, 1, f"{what}: {r.stdout}{r.stderr}")
+                    self.assertIn(f"cannot read {run.name}", r.stdout + r.stderr)
+                self.assertTrue(target.exists())
+            with self.subTest(what=what, when="after"):
+                chosen = [r for r in xv.runs_to_remove(xv.runs_overview(self.repo), 30, reports=True)
+                          if r["name"] == run.name]
+                self.assertEqual(len(chosen), 1)
+                os.chmod(target, 0o000)
+                removed, kept, failed = xv.runs_delete(self.repo, chosen, 30, reports=True)
+                os.chmod(target, mode)
+                self.assertEqual((removed, failed), ([], []))
+                self.assertTrue(kept[0].get("error"), f"{what}: {kept[0]['why']}")
+                self.assertIn("cannot be read", kept[0]["why"])
+                self.assertTrue(target.exists() and run.is_dir())
+
+    def test_no_runs_folder_is_not_created_by_the_report(self):
+        shutil.rmtree(self.repo / ".agent-kit" / "runs")
+        r = self.pr("runs")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no run folders", r.stdout)
+        self.assertFalse((self.repo / ".agent-kit" / "runs").exists())
 
 
 class Doctor(RepoCase):

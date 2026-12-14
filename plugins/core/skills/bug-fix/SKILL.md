@@ -40,6 +40,8 @@ unless your user settings send Claude elsewhere: an `apiKeyHelper`, Bedrock or V
   bugfix.py start --host <claude|codex> --test-cmd "<command>" --title "<short bug title>"
   ```
   Exit 5 means the test passes without the fix: it does not reproduce the bug. Rewrite it and try again.
+  Exit 6 means the command gave no result: it hit the time limit or the shell could not run it. That is not a
+  failing test. For a bug that hangs, give the test its own short time limit and a failing assertion.
 
 ## 3. Green: fix the cause
 - Do not touch the files of the red state (the script lists them). A test must never be bent to pass. If the test

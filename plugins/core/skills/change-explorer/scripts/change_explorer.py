@@ -59,27 +59,111 @@ def range_of(root, args):
 
 
 def parse_diff(text):
-    files, cur, hunk = [], None, None
-    for line in text.splitlines():
+    """The hunks of each file of a unified diff, in git's order. A hunk's lines are counted from its own header
+    (`@@ -a,b +c,d @@`), so a line of the change that looks like patch syntax stays a line of the change: an added
+    "++ Title" arrives as "+++ Title", a removed "-- x" as "--- x", and text can start with "@@" or "diff --git"
+    after its sign. Taking those for headers dropped them, and a file showed a count of changed lines with an empty
+    hunk. File headers are read only between hunks. A line ends where git ends it, at a newline: form feed, U+2028 and
+    the other characters str.splitlines also breaks on are part of a line's text, and breaking there threw the count
+    off and lost the lines after it."""
+    files, cur, hunk, old_left, new_left = [], None, None, 0, 0
+    for line in text.split("\n"):
+        sign = line[:1] or " "                             # an empty context line that lost its trailing space
+        if old_left > 0 or new_left > 0 or (hunk is not None and sign == "\\"):
+            if sign == "+":
+                new_left -= 1
+            elif sign == "-":
+                old_left -= 1
+            elif sign == " ":
+                old_left, new_left = old_left - 1, new_left - 1
+            elif sign != "\\":                             # not a line of a hunk: the counts were wrong; resync below
+                old_left = new_left = 0
+            if sign in "+- \\":
+                if len(hunk["lines"]) < MAX_HUNK_LINES and cur["kept"] < MAX_FILE_LINES:
+                    hunk["lines"].append(line[:400])
+                    cur["kept"] += 1
+                else:
+                    cur["truncated"] = True
+                continue
         if line.startswith("diff --git "):
             cur = {"hunks": [], "kept": 0, "truncated": False}
             files.append(cur)
             hunk = None
-        elif cur is None:
-            continue
-        elif line.startswith("+++ ") or line.startswith("--- "):
-            continue
-        elif line.startswith("@@"):
-            m = re.match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)", line)
-            hunk = {"old": int(m.group(1)), "new": int(m.group(2)), "header": m.group(3).strip(), "lines": []}
+        elif cur is not None and line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)", line)
+            if not m:
+                continue
+            hunk = {"old": int(m.group(1)), "new": int(m.group(3)), "header": m.group(5).strip(), "lines": []}
+            old_left = int(m.group(2)) if m.group(2) is not None else 1
+            new_left = int(m.group(4)) if m.group(4) is not None else 1
             cur["hunks"].append(hunk)
-        elif hunk is not None and line[:1] in ("+", "-", " ", "\\"):
-            if len(hunk["lines"]) < MAX_HUNK_LINES and cur["kept"] < MAX_FILE_LINES:
-                hunk["lines"].append(line[:400])
-                cur["kept"] += 1
-            else:
-                cur["truncated"] = True
     return files
+
+
+GITLINK = "160000"            # the mode of a submodule: a commit of another repository, not a file of this one
+
+
+def changed_paths(root, base, head):
+    """The files of the range in git's order, each a dict: path, old_path (None unless renamed or copied), status
+    letter, additions, deletions, binary, and the modes and object ids of its two sides. Renames and copies are both
+    detected (-M -C; a copy only from a file the same change also touches, which is what git finds without reading
+    every file). Read from git's NUL-separated output, where a name is the bytes between two NULs and a rename is two
+    names. The text form writes a rename as "old => new" or "dir/{old => new}/file", and " => " and braces are legal
+    in a file name: a new file called "before => after.md" was reported as "after.md", modified."""
+    def tokens(*flags):
+        return git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, *flags, "-z", "-M", "-C", base, head, cwd=root,
+                   strip=False).split("\0")
+    sides, tok, i = {}, tokens("--raw", "--no-abbrev"), 0
+    while i < len(tok) and tok[i]:                          # ":oldmode newmode oldid newid status", then the name(s)
+        old_mode, new_mode, old_id, new_id, status = tok[i].lstrip(":").split(" ")
+        two = status[0] in "RC"                             # renamed or copied: the old name, then the new one
+        sides[tok[i + 2 if two else i + 1]] = {"status": status[0], "old_mode": old_mode, "new_mode": new_mode,
+                                               "old_id": old_id, "new_id": new_id}
+        i += 3 if two else 2
+    out, tok, i = [], tokens("--numstat"), 0
+    while i < len(tok) and tok[i]:
+        add, dele, path = tok[i].split("\t", 2)
+        old = None
+        if path == "":                                      # a rename or a copy: the two names follow
+            old, path = tok[i + 1], tok[i + 2]
+            i += 2
+        i += 1
+        out.append({"path": path, "old_path": old, "additions": int(add) if add != "-" else 0,
+                    "deletions": int(dele) if dele != "-" else 0, "binary": add == "-",
+                    **sides.get(path, {"status": "M", "old_mode": "", "new_mode": "", "old_id": "", "new_id": ""})})
+    return out
+
+
+def patch_of(root, base, head, f):
+    """(hunks, truncated) of one file of changed_paths, asked from git for that file alone. The whole range's patch
+    cannot be split by position: git writes a file turned into a link (or back) as two patches for one changed file,
+    and every file after it got the diff of the one before.
+      - a renamed or copied file: the diff of its two contents, named by commit and path;
+      - a renamed submodule: its two commits, written as git writes them (they are not objects of this repository, so
+        there is nothing to diff);
+      - any other file: the diff of its own path and of nothing below it. The path is taken literally, and when it is
+        also a folder on the other side (a file or a submodule replaced by a folder, or back), the folder's files are
+        left out: each of them is a file of the change with a diff of its own. Two patches (a type change) are
+        joined."""
+    path, old_path = f["path"], f["old_path"]
+    gitlink = GITLINK in (f["old_mode"], f["new_mode"])
+    if old_path and gitlink:
+        lines = [] if f["old_id"] == f["new_id"] else [f"-Subproject commit {f['old_id']}",
+                                                        f"+Subproject commit {f['new_id']}"]
+        return ([{"old": 1, "new": 1, "header": "", "lines": lines}] if lines else []), False
+    if old_path:
+        text = git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "--unified=3", f"{base}:{old_path}", f"{head}:{path}",
+                   cwd=root, strip=False)
+    else:
+        # A submodule matches "path/" like a folder does, so that exclusion would drop the submodule itself. A
+        # submodule that takes the place of a folder (or gives it up) is told from the folder's files by what happened
+        # to it: it was added and they were removed, or the other way round.
+        only = [f":(top,literal){path}"] + ([] if gitlink else [f":(top,exclude,literal){path}/"])
+        same_fate = [f"--diff-filter={f['status']}"] if gitlink and f["status"] in "AD" else []
+        text = git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "--no-renames", *same_fate, "--unified=3", base, head,
+                   "--", *only, cwd=root, strip=False)
+    parts = parse_diff(text)
+    return [h for part in parts for h in part["hunks"]], any(part["truncated"] for part in parts)
 
 
 def import_graph(root, head, files_at_head):
@@ -135,8 +219,8 @@ def import_graph(root, head, files_at_head):
     patterns = {"python": ["*.py"], "js": ["*.js", "*.jsx", "*.ts", "*.tsx", "*.mjs", "*.cjs"], "dart": ["*.dart"]}
     for lang, globs in patterns.items():
         r = subprocess.run(["git", "-c", "core.quotePath=false", "grep", "-I", "-n", "-F", "-e", "import", "-e", "require", "-e", "from",
-                            "-e", "export", "-e", "part ", head, "--", *globs], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        for line in r.stdout.splitlines():
+                            "-e", "export", "-e", "part ", head, "--", *globs], cwd=root, capture_output=True)
+        for line in r.stdout.decode("utf-8", "replace").split("\n"):      # a line ends at a newline, nowhere else
             parts = line.split(":", 3)                  # <sha>:<path>:<line>:<text>
             if len(parts) < 4:
                 continue
@@ -164,28 +248,22 @@ def facts(args):
     root = xv.repo_root()
     xv.runs_dir(root)                                    # the runs folder ignores itself; .git is never written
     base, head, kind, title, label = range_of(root, args)
-    numstat = git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "--numstat", "-M", base, head, cwd=root)
-    status = dict((line.split("\t")[-1], line.split("\t")[0][0])
-                  for line in git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "--name-status", "-M", base, head, cwd=root).splitlines() if line)
-    diff_files = parse_diff(git(*xv.DIFF_CONF, "diff", *xv.DIFF_FLAGS, "-M", "--unified=3", base, head, cwd=root))
     files, budget = [], MAX_TOTAL_LINES
-    for i, line in enumerate(l for l in numstat.splitlines() if l):
-        add, dele, path = line.split("\t", 2)
-        if " => " in path:                              # renames: keep the new path
-            path = re.sub(r"\{(.*?) => (.*?)\}", r"\2", path).split(" => ")[-1].replace("//", "/")
-        entry = {"path": path, "status": status.get(path, "M"), "additions": int(add) if add != "-" else 0,
-                 "deletions": int(dele) if dele != "-" else 0, "binary": add == "-",
-                 "language": LANG.get(PurePosixPath(path).suffix, "other"),
+    for i, f in enumerate(changed_paths(root, base, head)):
+        path = f["path"]
+        entry = {"path": path, "status": f["status"], "additions": f["additions"], "deletions": f["deletions"],
+                 "binary": f["binary"], "language": LANG.get(PurePosixPath(path).suffix, "other"),
                  "area": path.split("/")[0] if "/" in path else "(root)"}
-        if i < MAX_FILES_WITH_DIFF and i < len(diff_files) and budget > 0:
-            entry["hunks"] = diff_files[i]["hunks"]
-            entry["truncated"] = diff_files[i]["truncated"]
+        if f["old_path"]:
+            entry["old_path"] = f["old_path"]               # renamed or copied from
+        if i < MAX_FILES_WITH_DIFF and budget > 0:
+            entry["hunks"], entry["truncated"] = patch_of(root, base, head, f)
             budget -= sum(len(h["lines"]) for h in entry["hunks"])
         files.append(entry)
     if not files:
         die("no changes in this range: nothing to explore")
     changed = {f["path"] for f in files if f["status"] != "D"}
-    at_head = [f for f in git("-c", "core.quotePath=false", "ls-tree", "-r", "--name-only", head, cwd=root).splitlines() if f]
+    at_head = [f for f in git("ls-tree", "-r", "-z", "--name-only", head, cwd=root, strip=False).split("\0") if f]
     edges = import_graph(root, head, at_head)
     importers = defaultdict(set)
     imports = defaultdict(set)
@@ -199,8 +277,8 @@ def facts(args):
     tests = sorted({f for f in near | changed
                     if re.search(r"(^|/)(tests?|__tests__|spec)/|_test\.|\.test\.|\.spec\.|(^|/)test_", f)})
     commits = [dict(zip(("sha", "author", "date", "subject"), c.split("\x1f")))
-               for c in git("log", "--format=%h\x1f%an\x1f%ad\x1f%s", "--date=short", f"{base}..{head}",
-                            cwd=root).splitlines() if c]
+               for c in git("log", "-z", "--format=%h\x1f%an\x1f%ad\x1f%s", "--date=short", f"{base}..{head}",
+                            cwd=root, strip=False).split("\0") if c]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40] or "change"
     d = xv.new_run_dir(root, f"explorer-{slug}")
     data = {"repo": root.name, "title": title, "label": label, "kind": kind, "base": base, "head": head,
@@ -239,8 +317,10 @@ def validate(root, data, a):
 
     def file_lines(path):
         if path not in lengths:
-            r = subprocess.run(["git", "show", f"{head}:{path}"], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            lengths[path] = len(r.stdout.splitlines()) if r.returncode == 0 else None
+            r = subprocess.run(["git", "show", f"{head}:{path}"], cwd=root, capture_output=True)
+            body = r.stdout                                 # lines as git and editors count them: ended by a newline
+            lengths[path] = (body.count(b"\n") + (1 if body and not body.endswith(b"\n") else 0)
+                             if r.returncode == 0 else None)
         return lengths[path]
 
     def check_cite(c, where):

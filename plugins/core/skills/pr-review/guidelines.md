@@ -98,5 +98,6 @@ The review lives in `findings.json` in the run folder. `scripts/pr_review.py` ch
   - `withdrawn`: you accept that it does not hold;
   - `deferred`: left for later by a project rule or by the user (say which in `response`). A confirmed finding with a
     priority in `fix_priorities` can be deferred only by the user: the script sends it to the human gate.
+    One the verifier only partly confirms gets another round first, withdrawn or deferred.
 - Once a finding has been verified it stays in the file; its outcome goes in `status`.
 - `response`: your reply to the second reviewer, such as why you withdrew it, why you keep it, or how you fixed it.

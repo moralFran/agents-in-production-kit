@@ -73,6 +73,8 @@ the parser cannot read is blocked as a whole; rewrite it more simply.
      `without`: none of these options is present, for a command that is fine only with a given option, e.g.
      `{"command": "git", "args": ["worktree", "add"], "without": ["--detach", "-d"], "reason": "..."}`.
    - A rule with only `command` blocks the program itself.
+   - A condition of the wrong type is an error, and the hook then blocks every command until the policy is
+     fixed: `"args": "push"` must be `"args": ["push"]`. Empty lists and empty patterns are errors too.
 3. Check it, with commands that must be blocked and commands that must pass:
    ```
    python3 <skill folder>/scripts/command_guard.py check -- "make NAME=fn firebase-deploy-cf"
