@@ -23,11 +23,11 @@ The `core` plugin:
 
 | Skill | What it does |
 |---|---|
-| `pr-review` | Reviews a branch on four axes, ranks findings P0 to P3, has the other vendor's model verify each one with evidence, fixes the confirmed ones. At most three verification rounds, then you decide. |
+| `pr-review` | Reviews branches on four axes and ranks findings P0–P3. The other vendor's model checks the evidence for each finding. The agent fixes confirmed issues. You decide any remaining disputes after up to three rounds. [Preview and clean up old runs](#clean-up-old-runs). |
 | `bug-fix` | Reproduce first: a test that fails for the reported reason, proven red before the fix and green after in clean copies, then checked by the other vendor's model. |
 | `change-explorer` | Builds a self-contained HTML report of a branch or commit: flows as diagrams, the import graph around the change, risks and the full diff. Every claim cites `file:line`. |
 | `command-guard` | Blocks the shell commands a repository forbids (`git push`, a deploy, a command without the project's wrapper), from a policy file in the repository. |
-| `project-memory` | Shared memory in the repository: who is doing what, learned rules, handoffs between agents and vendors. |
+| `project-memory` | Shares active work, lessons and handoffs between Claude Code and Codex. Moves completed work and lessons into [weekly archives](#how-project-memory-stays-small) after seven days. [`kit analyze`](#analyze-local-model-usage) checks local session logs for cache reuse, repeated prompts, context growth and compactions. |
 | `promote-learnings` | Turns recurring learnings into a test, a lint rule or a hook. |
 | `project-profile` | Writes `.agent-kit/project.md`: the repository's git rules, test and build commands, and limits that the other skills follow. |
 | `spec-first` | No code before an approved spec; then checks every acceptance criterion. |
@@ -261,6 +261,22 @@ memory archives and writes the report to stdout. Keep it local or redirect it to
 - **Recommendations** — The script flags inputs at 80% of a known window, prompts of 2,000 characters,
   exact repeated prompts of at least 200 characters, tool results of 10,000 characters, and follow-up cache
   reuse below 50%. These are heuristics. Compare similar tasks before and after changing one thing.
+
+## Clean up old runs
+
+Run this from your project directory to preview how much space you can reclaim in `.agent-kit/runs/`.
+
+```sh
+python3 ~/agent-kit/plugins/core/skills/pr-review/scripts/pr_review.py runs
+```
+
+The preview lists each run's age and size. It marks completed reviews and bug fixes with no changes
+for at least 30 days. Use `--older-than 60` to change the cutoff to 60 days. Add `--reports` to include
+rendered Change Explorer reports of the same age.
+
+Check the preview, then add `--delete` to the same command to remove the matching folders, including their
+snapshots, diffs and logs. Cleanup skips open runs, runs awaiting a human decision and unfinished reports.
+It leaves `.agent-kit/memory/` and its weekly archives untouched.
 
 ## What the hooks do
 
