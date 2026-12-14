@@ -198,6 +198,70 @@ Read this before using the kit in a repository whose code must not go to a secon
 Then ask for the work in plain words: "review this branch", "fix this bug", "explain this PR". The router points
 the agent at the skill.
 
+## How project memory stays small
+
+In repositories with project memory, the next session, `memory.py list` or `memory.py new` moves completed
+work and learnings at least seven days old into weekly Markdown backups under `.agent-kit/memory/archive/`.
+Open claims, pending handoffs and unresolved warnings stay live. An active lesson also leaves the prompt after
+seven days, so promote permanent rules to tests or project instructions. Shared repositories should commit the
+weekly backups with the live files. There is no background job.
+
+The [project-memory script](plugins/core/skills/project-memory/scripts/memory.py) limits startup context to
+3,200 characters. The router adds skill names and only describes matches on the relevant prompt. To inspect
+data from the repository where memory is enabled, run the script with one of these commands.
+
+| Command | What you get |
+|---|---|
+| `list`, `list --all` | Current summary or all live headings and rules |
+| `show H-0007` | One current handoff |
+| `archive --dry-run` | Count of entries eligible for rotation |
+| `history "discount"`, `history L-0004` | Matching backup headings or one full record |
+| `check` | Full integrity scan including legacy archives |
+
+Memory hooks keep backup entries out of prompts. Committed backups still appear in review snapshots and can be
+read by a verifier. Use local memory to keep them out of git. Rotation validates all destination weeks first.
+An interrupted move resumes under the project lock. A status change may check the original week for an
+interrupted move from an older version. New or changed archives are read once to index their IDs. The [memory guide](plugins/core/skills/project-memory/SKILL.md)
+describes the retention dates, recovery and local cache.
+
+## Analyze local model usage
+
+From the project you want to measure, run the kit from your clone.
+
+```sh
+python3 ~/agent-kit/scripts/kit analyze
+python3 ~/agent-kit/scripts/kit analyze --current
+python3 ~/agent-kit/scripts/kit analyze --provider claude --days 14 --json
+```
+
+The [project-memory skill](plugins/core/skills/project-memory/SKILL.md) offers the same command as
+`memory.py analyze`. It runs only on request, even without project memory. It calls no model, reads no
+memory archives and writes the report to stdout. Keep it local or redirect it to a private file.
+
+- **Scope** — The default is seven rolling days for this project. Narrow it with `--days N`, `--provider codex`,
+  `--provider claude` or `--model ID`. `--current` requires a matching environment session ID and never falls
+  back to another session. Otherwise the report highlights the current or latest observed model and groups all
+  matching sessions by tool and model. A session that changed models can appear in multiple groups.
+- **Inputs** — Reads JSONL under `$CODEX_HOME/sessions` and `$CLAUDE_CONFIG_DIR/projects`, defaulting to
+  `~/.codex/sessions` and `~/.claude/projects`. The first recorded working directory scopes each transcript.
+  Nested repositories, kit test folders and identified subagents are excluded. Each matching transcript file
+  counts as one session. Only events in the requested window count. The reader skips malformed records and
+  lines over 8 MiB and reports incomplete coverage. Missing history, incomplete logs and new formats can
+  leave gaps.
+- **Cache** — The percentage is the share of recorded input tokens read from cache on calls with complete
+  counters. Codex reports input inclusive of cache reads. Claude reports ordinary input, writes and reads
+  separately. The report ignores repeated Codex cumulative snapshots and keeps the last usage per Claude
+  message ID. For mixed Codex logs it matches duplicate prompt text and compaction events across record
+  formats within the same turn and request boundary. Separate calls count independently. See [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) and
+  [Anthropic](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for counter definitions.
+- **Context** — Compare p50, p95 and peak input per call with the reported context window when available.
+  Compaction pairs compare the nearest recorded input before and after a boundary within the same session
+  and model. Other activity can affect the difference. The report measures text in characters, tokens from
+  usage counters and file sizes in bytes. It omits conversation text, paths and session IDs.
+- **Recommendations** — The script flags inputs at 80% of a known window, prompts of 2,000 characters,
+  exact repeated prompts of at least 200 characters, tool results of 10,000 characters, and follow-up cache
+  reuse below 50%. These are heuristics. Compare similar tasks before and after changing one thing.
+
 ## What the hooks do
 
 | Event | Script | When the hook itself fails |

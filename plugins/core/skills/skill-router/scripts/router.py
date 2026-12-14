@@ -10,6 +10,7 @@
 The user opts out per request ("sem skill", "no skills", "sem pr-review") or per repository (`skill_routing: false` in
 .agent-kit/project.md). The router is a hint, not a control: on any error it says nothing and lets the prompt through.
 """
+import functools
 import json
 import os
 import re
@@ -23,6 +24,7 @@ sys.path.insert(0, str(SKILLS.parent / "lib"))
 import xvendor as xv  # noqa: E402  (shared profile parser)
 
 
+@functools.cache  # One script invocation. The next prompt starts a fresh process.
 def routes():
     """Read when needed, inside the hook's error handling: a broken routes.json must not crash the script on import."""
     return json.loads((SKILL / "routes.json").read_text())
@@ -50,28 +52,16 @@ def routing_off(root):
     return xv.profile_flag(root, "skill_routing") is False
 
 
-def description(skill_dir):
-    text = (skill_dir / "SKILL.md").read_text()
-    m = re.search(r'^description:\s*"?(.*?)"?\s*$', text, re.M)
-    first = re.split(r"(?<=\.)\s", m.group(1))[0] if m else ""
-    return first[:200]
-
-
 def catalog():
-    rows = []
-    for d in sorted(p for p in SKILLS.iterdir() if (p / "SKILL.md").exists() and p.name != SKILL.name):
-        rows.append(f"- {skill_ref(d.name)}: {description(d)}")
-    return rows
+    # The host already exposes descriptions. Route particular prompts with routes.json.
+    return ", ".join(skill_ref(d.name) for d in sorted(SKILLS.iterdir())
+                     if d.name != SKILL.name and (d / "SKILL.md").is_file())
 
 
 def session_text():
-    return "\n".join([
-        "Skills (agent-kit): when a request is the kind of work one of the available skills covers, use that skill "
-        "for it, even if the user did not name it: invoke it first and follow its steps. This covers this kit's "
-        "skills and any other skill installed here. Skip a skill only when the user says so (for example "
-        "\"sem skill\", \"no skills\", \"sem pr-review\"). If you skip a fitting skill for another reason, say why "
-        "in one line.",
-        "This kit's skills:", *catalog()])
+    return ("Skills (agent-kit): invoke any matching installed skill first and follow its steps, even when unnamed. "
+            "Skip a skill only when the user says so (e.g. 'no skills', 'sem pr-review'). "
+            "Explain any other skip in one line.\nThis kit's skills: " + catalog())
 
 
 def subagent_text():

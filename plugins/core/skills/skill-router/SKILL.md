@@ -8,7 +8,7 @@ description: "Makes agents use the available skills by default, in Claude Code a
 The `core` plugin ships two hooks that run this skill's script, `scripts/router.py`:
 
 - **Session start:** the agent gets the rule (when a request is the kind of work a skill covers, use that skill even if
-  the user did not name it; skip it only when the user says so) and the catalog of this kit's skills. The rule also
+  the user did not name it; skip it only when the user says so) and a compact list of this kit’s skill names. The rule also
   covers skills from other plugins.
 - **Every prompt:** the script matches the prompt against `routes.json` and adds one line: the skills that fit, or a
   short reminder when none matches. It adds nothing when the user opted out.

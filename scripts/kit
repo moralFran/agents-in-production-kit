@@ -19,6 +19,7 @@ Commands:
   kit new skill|agent|workflow <plugin> <name> [-d DESC]
   kit build                    regenerate the Codex files
   kit check                    names, TODO descriptions, generated files up to date, `claude plugin validate`
+  kit analyze                  analyze local model usage for the current project
   kit list                     every component, by plugin
   kit test                     the kit's own tests (tests/, fake verifier CLIs, no model calls)
   kit codex-agents [--repo P]  copy the generated agents to ~/.codex/agents (or P/.codex/agents)
@@ -491,8 +492,13 @@ def codex_agents(args):
 
 
 def main():
+    if sys.argv[1:2] == ["analyze"]:
+        sys.path.insert(0, str(PLUGINS / "core/skills/project-memory/scripts"))
+        import session_report
+        return session_report.main(sys.argv[2:])
     ap = argparse.ArgumentParser(prog="kit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("analyze", help="inspect local Codex and Claude Code usage on demand")
     n = sub.add_parser("new")
     n.add_argument("kind", choices=["plugin", "skill", "agent", "workflow"])
     n.add_argument("plugin")

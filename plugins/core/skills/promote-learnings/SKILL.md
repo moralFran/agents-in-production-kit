@@ -14,7 +14,7 @@ time. This skill moves rules from the first kind to the second, with the user's 
 - **Writing:** proposals and what you tell the user go through the `unslop` skill (`../unslop/SKILL.md`).
 
 ## 1. Read and group
-Run `memory.py list` and read every active entry in `learnings.md`. Group entries that share a cause; a group with
+Run `memory.py list --all` and inspect active lessons with `memory.py show ID`. Group entries that share a cause; a group with
 two or more entries is a strong candidate.
 
 ## 2. Pick the strongest guardrail for each group
@@ -47,7 +47,7 @@ For each learning now enforced:
 memory.py promote L-0004 --to "test/checkout/discount_test.dart: rejects out-of-range percent"
 ```
 `--to` names where the rule now lives (160 characters at most). Promoted learnings leave the active rules list but stay
-in the file as history. Run `memory.py check`.
+in the file for seven days. Use `memory.py history ID` later.
 
 ## 6. Report
 Tell the user which learnings were promoted and where, which stayed active and why, and the test results. Changes stay

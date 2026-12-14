@@ -5,7 +5,7 @@ Three files under <repo>/.agent-kit/memory/:
   sync.md       who is doing what right now, and do-not-touch warnings   (ids S-NNNN, W-NNNN)
   learnings.md  mistakes and gaps found in this project, each with the rule that prevents it   (L-NNNN)
   handoff.md    work passed from one agent or model to the next   (H-NNNN)
-plus archive/<year>.md for finished sync entries and handoffs.
+plus weekly backups in archive/ for completed work and older learnings.
 
     memory.py init [--shared]
     memory.py new sync|warning|learning|handoff --model M --tool T [--json FILE] [--session ID]   (JSON on stdin)
@@ -15,9 +15,12 @@ plus archive/<year>.md for finished sync entries and handoffs.
     memory.py supersede L-0003 --by L-0009
     memory.py promote L-0003 --to "tests/test_discount.py"   the rule is now enforced elsewhere
     memory.py hook session-start|subagent-start|stop    (called by the plugin's hooks; hook JSON on stdin)
-    memory.py list
-    memory.py archive [--days 14]
+    memory.py list [--all]             bounded summary, or every current item
+    memory.py show ID                  one live record
+    memory.py history ID_OR_TEXT       explicit lookup in backups
+    memory.py archive [--days 7]       preview with --dry-run
     memory.py import-sync PATH          keep an existing sync file in archive/ as legacy history
+    memory.py analyze [--days 7] [--current] [--provider codex|claude] [--model ID] [--json]
     memory.py check
 
 Every entry heading: `### <ID> · <YYYY-MM-DD HH:MM ±zzzz> · <model> · <tool> · <title>`.
@@ -28,21 +31,26 @@ record the session that made them (.state/claims.json); the Stop hook asks only 
 """
 import argparse
 import contextlib
+import contextvars
 import datetime as dt
 import fcntl
+import hashlib
 import io
 import json
-import re
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL.parent.parent / "lib"))
 import xvendor as xv  # noqa: E402  (shared profile parser)
-ENTRY_RE = re.compile(r"^### ([SWLH])-(\d{4}) · ", re.M)
+KEEP_DAYS = 7
+CONTEXT_LIMIT = 3200
+ENTRY_RE = re.compile(r"^### ([SWLH])-(\d{4,}) · ", re.M)
 SECTION_RE = re.compile(r"^## (.+)$", re.M)
 FILES = {"sync": "sync.md", "warning": "sync.md", "learning": "learnings.md", "handoff": "handoff.md"}
 PREFIX = {"sync": "S", "warning": "W", "learning": "L", "handoff": "H"}
@@ -89,13 +97,50 @@ def mem_dir():
     return repo_root() / ".agent-kit" / "memory"
 
 
-def need(path):
+def optional_contents(path):
+    if path.is_symlink():
+        die(f"refusing a linked memory file: {path}")
     if not path.exists():
-        die(f"{path} not found; run: memory.py init", 3)
+        return None
+    # Rotation must fingerprint the original cache even when it cannot be decoded.
+    if path.name == "archive-ids.json":
+        return path.read_bytes()
     return path.read_text()
 
 
+def need(path):
+    contents = optional_contents(path)
+    if contents is None:
+        die(f"{path} not found; run: memory.py init", 3)
+    return contents
+
+
+def validate_paths(d):
+    for path in (d.parent, d, d / ".state", d / "archive", d / ".state/lock"):
+        if path.is_symlink():
+            die(f"refusing a linked memory path: {path}")
+
+
+def check_index(d):
+    """An unresolved index may have no conflict markers left in the work tree."""
+    root = d.parent.parent
+    if not (root / ".git").exists():
+        return
+    result = subprocess.run(["git", "--no-optional-locks", "ls-files", "--unmerged", "-z", "--",
+                             ".agent-kit/memory/"], cwd=root, capture_output=True)
+    if result.returncode:
+        raise ValueError("cannot check the Git index for project memory conflicts")
+    if result.stdout:
+        raise ValueError("unresolved Git conflict in project memory. Resolve and stage it before rotating")
+
+
+def check_markers(text, name):
+    if re.search(r"^(?:<{7,}|>{7,}|\|{7,}|={7,})(?:[ \t].*)?$", text, re.M):
+        raise ValueError(f"unresolved conflict markers in {name}")
+
+
 def state_dir(d):
+    validate_paths(d)
     sd = d / ".state"
     sd.mkdir(parents=True, exist_ok=True)
     ign = sd / ".gitignore"
@@ -113,16 +158,35 @@ def locked(d=None):
     with open(state_dir(d) / "lock", "a+") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
+            check_index(d)
             yield
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+# Scope the final check to rotation writes, including the time spent flushing the temporary file.
+_rotation = contextvars.ContextVar("memory_rotation", default=None)
+
+
 def write(path, text):
     """Atomic: readers never see a half-written file."""
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        rotation = _rotation.get()
+        if rotation is None:
+            os.replace(tmp, path)
+        else:
+            rotation.install(tmp, path, text)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def current_session(explicit=None):
@@ -185,23 +249,71 @@ def find_entry(text, eid):
     return m.start(), end
 
 
-def all_ids(prefix):
-    ids = set()
-    d = mem_dir()
-    for p in [d / f for f in set(FILES.values())] + sorted((d / "archive").glob("*.md")):
-        if p.exists():
-            ids |= {int(n) for k, n in ENTRY_RE.findall(p.read_text()) if k == prefix}
-    return ids
+def maxima(text):
+    high = {}
+    for kind, number in ENTRY_RE.findall(text):
+        high[kind] = max(high.get(kind, 0), int(number))
+    return high
+
+
+def archive_index(d, read=optional_contents):
+    """Return None for damaged metadata so even an empty rebuilt index replaces it."""
+    raw = read(d / ".state/archive-ids.json")
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except (ValueError, RecursionError):
+        return None
+
+
+def archive_id_entry(name, sig, high):
+    """Bind the maxima to one backup without hashing its contents on every allocation."""
+    return [sig, high, fingerprint(json.dumps([name, sig, high], sort_keys=True))]
+
+
+def valid_id_entry(name, entry):
+    # Older caches have no checksum. Rebuild them from the backup before trusting any ID.
+    if not isinstance(entry, list) or len(entry) != 3:
+        return False
+    sig, high, _ = entry
+    return (isinstance(sig, list) and len(sig) == 4 and all(type(n) is int for n in sig)
+            and isinstance(high, dict) and all(type(n) is int for n in high.values())
+            and entry == archive_id_entry(name, sig, high))
+
+
+def signature(path):
+    st = path.stat()
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
 
 
 def next_id(prefix):
-    ids = all_ids(prefix)
-    return f"{prefix}-{(max(ids) + 1 if ids else 1):04d}"
+    d = mem_dir()
+    live = d / ("learnings.md" if prefix == "L" else DONE_SECTION[prefix][0])
+    high = maxima(need(live)).get(prefix, 0)
+    old = archive_index(d)
+    rebuild = old is None
+    old = old or {}
+    current = {}
+    for p in (d / "archive").glob("*.md"):
+        sig = signature(p)
+        entry = old.get(p.name)
+        if not valid_id_entry(p.name, entry) or entry[0] != sig:
+            entry = archive_id_entry(p.name, sig, maxima(need(p)))
+            rebuild = True
+        current[p.name] = entry
+        high = max(high, entry[1].get(prefix, 0))
+    if rebuild or current.keys() != old.keys():
+        write(state_dir(d) / "archive-ids.json", json.dumps(current, sort_keys=True))
+    return f"{prefix}-{high + 1:04d}"
 
 
 # -------------------------------------------------------------------------------------------------------- commands
 def init(args):
     d = mem_dir()
+    validate_paths(d)
+    check_index(d)
     (d / "archive").mkdir(parents=True, exist_ok=True)
     made = []
     for name in ("sync.md", "learnings.md", "handoff.md"):
@@ -225,6 +337,8 @@ def read_payload(args, kind):
         data = json.loads(raw)
     except ValueError as e:
         die(f"input is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        die("input must be a JSON object")
     errs = []
     for k, (req, cap) in FIELDS[kind].items():
         v = data.get(k, "")
@@ -276,8 +390,11 @@ def render(kind, eid, data, model, tool):
 def new(args):
     kind = args.kind
     data = read_payload(args, kind)
-    with locked():
-        path = mem_dir() / FILES[kind]
+    d = mem_dir()
+    with locked(d):
+        path = d / FILES[kind]
+        find_section(need(path), TARGET_SECTION[kind])
+        archive_locked(d, cutoff_for(KEEP_DAYS))
         text = need(path)
         eid = next_id(PREFIX[kind])
         text = insert_entry(text, TARGET_SECTION[kind], render(kind, eid, data, args.model, args.tool))
@@ -290,13 +407,23 @@ def new(args):
 
 
 def set_status(path, eid, status):
+    if eid in pending_moves(path.parent):
+        raise ValueError(f"{eid} has an unfinished rotation. Run memory.py archive before changing status")
     text = need(path)
+    check_markers(text, path.name)
     span = find_entry(text, eid)
     if not span:
         die(f"{eid} not found in {path.name}")
     a, b = span
     block = text[a:b]
-    block = re.sub(r"^- \*\*Status:\*\* .*$", f"- **Status:** {status}", block, count=1, flags=re.M)
+    # Older versions could leave both copies without a journal. Inspect only the original week.
+    section = section_of(text, a)
+    if section in ("Entries", "Done"):
+        week = record_date(block, section).strftime("%G-W%V")
+        backup = path.parent / "archive" / f"{week}.md"
+        if (backup.exists() or backup.is_symlink()) and eid in weekly_records(need(backup), week):
+            raise ValueError(f"{eid} is already backed up in {week}. Retry the interrupted archive before editing")
+    block = re.sub(r"^- \*\*Status:\*\* .*$", lambda _: f"- **Status:** {status}", block, count=1, flags=re.M)
     return text, a, b, block
 
 
@@ -358,9 +485,9 @@ def done(args):
 def supersede(args):
     path = mem_dir() / "learnings.md"
     with locked():
-        if args.by not in need(path):
+        if args.by == args.id or not find_entry(need(path), args.by):
             die(f"{args.by} not found")
-        text, a, b, block = set_status(path, args.id, f"superseded by {args.by}")
+        text, a, b, block = set_status(path, args.id, f"superseded by {args.by} · {now()}")
         write(path, rebuild_rules(text[:a] + block + text[b:]))
     print(f"{args.id} superseded by {args.by}")
 
@@ -400,33 +527,55 @@ def hook_root(payload):
     return Path(r.stdout.strip()) if r.returncode == 0 else Path(cwd)
 
 
+def heading(e):
+    fields = e.splitlines()[0][4:].split(" · ", 4)
+    return f"{fields[0]} {fields[-1]}"
+
+
+def rule_span(text):
+    """Only whole marker lines inside the Rules section delimit generated content."""
+    _, a, b = find_section(text, "Rules")
+    markers = list(re.finditer(rf"^(?:{re.escape(RULES_START)}|{re.escape(RULES_END)})$", text[a:b], re.M))
+    if [m.group() for m in markers] != [RULES_START, RULES_END]:
+        raise ValueError("invalid rule markers in learnings.md")
+    return a + markers[0].start(), a + markers[1].end()
+
+
+def active_rules(learn):
+    start, end = rule_span(learn)
+    rules = [line[2:] for line in learn[start:end].splitlines() if line.startswith("- ")]
+    return sorted(rules, key=lambda line: int(line.split(":")[0][2:]), reverse=True)
+
+
 def session_context(d, tool):
-    sync, hand, learn = (d / "sync.md").read_text(), (d / "handoff.md").read_text(), (d / "learnings.md").read_text()
-    out = ["Project memory (.agent-kit/memory/). Read it before working; write only through the project-memory "
-           "skill's script."]
-    warns = [e.splitlines()[0][4:] for e in entries_in(sync, "Warnings: do not touch")]
-    prog = [e.splitlines()[0][4:] for e in entries_in(sync, "In progress")]
+    sync, hand, learn = (need(d / f) for f in ("sync.md", "handoff.md", "learnings.md"))
+    # Subagents may start after a long-running session crosses the cutoff. Filter in memory only.
+    _, learn = partition(learn, "Entries", cutoff_for(KEEP_DAYS))
+    warns = [heading(e) for e in entries_in(sync, "Warnings: do not touch")]
+    prog = [heading(e) for e in entries_in(sync, "In progress")]
     mine = []
     for e in entries_in(hand, "Open"):
         to = re.search(r"^- \*\*To:\*\* (.*)$", e, re.M)
         if to and for_me(to.group(1), tool):
-            goal = re.search(r"^- \*\*Goal:\*\* (.*)$", e, re.M)
-            mine.append(e.splitlines()[0][4:] + (f" | goal: {goal.group(1)}" if goal else ""))
-    m = re.search(re.escape(RULES_START) + r"(.*?)" + re.escape(RULES_END), learn, re.S)
-    rules = [line[2:] for line in (m.group(1).splitlines() if m else []) if line.startswith("- ")]
-    for title, items in (("Warnings: do not touch", warns), ("Work in progress by other agents", prog),
-                         ("Open handoffs for you", mine)):
-        if items:
-            out += [f"{title} ({len(items)}):"] + [f"- {x}" for x in items[:20]]
-    if rules:
-        out += [f"Rules learned in this project ({len(rules)}):"] + [f"- {r}" for r in rules[:40]]
-        if len(rules) > 40:
-            out.append(f"- ... {len(rules) - 40} more in learnings.md")
-        if len(rules) > 15:
-            out.append("There are many active rules: suggest the promote-learnings skill to the user.")
-    if mine:
-        out.append("Take an open handoff (memory.py take) before working on it.")
-    return "\n".join(out)[:9000]
+            mine.append(heading(e))
+    rules = active_rules(learn)
+    groups = [("Warnings: do not touch", warns), ("In progress", prog),
+              ("Open handoffs for you", mine), ("Learned rules", rules)]
+    lines = ["Project memory: use memory.py show ID for details, list --all for overflow. "
+             "Check warnings and claims before editing. Take handoffs before starting."]
+    for title, items in groups:
+        if not items:
+            continue
+        lines.append(f"{title} ({len(items)}):")
+        for i, item in enumerate(items):
+            # Reserve space for the remaining section counts. Never cut a rule mid-sentence.
+            if i >= 12 or len("\n".join(lines)) + len(item) > CONTEXT_LIMIT - 260:
+                lines.append(f"  ... {len(items) - i} more")
+                break
+            lines.append(f"- {item}")
+    if len(rules) > 15:
+        lines.append("Consider promote-learnings.")
+    return "\n".join(lines)
 
 
 def stop_reasons(d, session):
@@ -434,11 +583,11 @@ def stop_reasons(d, session):
     mine = {eid for eid, s in load_claims(d).items() if s == session}
     reasons = []
     for e in entries_in((d / "sync.md").read_text(), "In progress"):
-        head = re.match(r"### (S-\d{4}) · [^·]+ · [^·]+ · [^·]+ · (.*)", e)
+        head = re.match(r"### (S-\d{4,}) · [^·]+ · [^·]+ · [^·]+ · (.*)", e)
         if head and head.group(1) in mine:
             reasons.append(f"{head.group(1)} ({head.group(2).strip()}) is still in progress")
     for e in entries_in((d / "handoff.md").read_text(), "Taken"):
-        hid = re.match(r"### (H-\d{4})", e)
+        hid = re.match(r"### (H-\d{4,})", e)
         if hid and hid.group(1) in mine:
             reasons.append(f"{hid.group(1)} was taken in this session and is not done")
     return reasons
@@ -490,11 +639,17 @@ def run_hook(args):
         return                                         # memory not set up here: stay silent
     if missing:                                        # set up but incomplete: say so, do not go quiet
         die(f"the project memory is incomplete: {', '.join(missing)} missing from .agent-kit/memory/")
+    validate_paths(d)
     tool = hook_tool()
     if args.event in HOOK_EVENTS:
         event = HOOK_EVENTS[args.event]
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
-                                                 "additionalContext": session_context(d, tool)}}))
+        reply = {}
+        if args.event == "session-start":
+            warning = try_rotate(d)
+            if warning:
+                reply["systemMessage"] = warning
+        reply["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": session_context(d, tool)}
+        print(json.dumps(reply))
         return
     # stop
     session = payload.get("session_id") or ""
@@ -512,9 +667,9 @@ def run_hook(args):
 
 def rebuild_rules(text):
     by_cat = {}
-    for m in re.finditer(r"^### (L-\d{4}) · .*?$(.*?)(?=^### |^## |\Z)", text, re.M | re.S):
+    for m in re.finditer(r"^### (L-\d{4,}) · .*?$(.*?)(?=^### |^## |\Z)", text, re.M | re.S):
         body = m.group(2)
-        if "**Status:** active" not in body:
+        if not re.search(r"^- \*\*Status:\*\* active$", body, re.M):
             continue
         rule = re.search(r"^- \*\*Rule:\*\* (.*)$", body, re.M)
         cat = re.search(r"^- \*\*Category:\*\* (.*)$", body, re.M)
@@ -524,10 +679,10 @@ def rebuild_rules(text):
     for cat in sorted(by_cat):
         lines += [f"**{cat}**", *sorted(by_cat[cat], reverse=True), ""]
     lines.append(RULES_END)
-    block = "\n".join(lines)
-    if RULES_START in text:
-        return re.sub(re.escape(RULES_START) + r".*?" + re.escape(RULES_END), lambda _: block, text, flags=re.S)
-    return text
+    start, end = rule_span(text)
+    result = text[:start] + "\n".join(lines) + text[end:]
+    rule_span(result)
+    return result
 
 
 def entries_in(text, section):
@@ -537,47 +692,362 @@ def entries_in(text, section):
 
 def list_cmd(args):
     d = mem_dir()
-    sync, hand, learn = need(d / "sync.md"), need(d / "handoff.md"), need(d / "learnings.md")
+    validate_paths(d)
+    warning = try_rotate(d)
+    if warning:
+        print(warning, file=sys.stderr)
+    sync, hand = need(d / "sync.md"), need(d / "handoff.md")
+
+    def show_group(title, items):
+        print(f"{title} ({len(items)})")
+        limit = len(items) if args.all else 12
+        for item in items[:limit]:
+            print(f"  {item}")
+        if len(items) > limit:
+            print(f"  ... {len(items) - limit} more (memory.py list --all)")
+
     for title, text, section in (("Warnings", sync, "Warnings: do not touch"), ("In progress", sync, "In progress"),
                                  ("Open handoffs", hand, "Open"), ("Taken handoffs", hand, "Taken")):
-        items = [e.splitlines()[0][4:] for e in entries_in(text, section)]
-        print(f"{title} ({len(items)})")
-        for i in items:
-            print(f"  {i}")
-    m = re.search(re.escape(RULES_START) + r"(.*?)" + re.escape(RULES_END), learn, re.S)
-    rules = [line for line in (m.group(1).splitlines() if m else []) if line.startswith("- ")]
-    print(f"Active rules ({len(rules)})")
-    for r in rules:
-        print(f"  {r[2:]}")
+        show_group(title, [e.splitlines()[0][4:] for e in entries_in(text, section)])
+    _, learn = partition(need(d / "learnings.md"), "Entries", cutoff_for(KEEP_DAYS))
+    show_group("Active rules", active_rules(learn))
+
+
+def show(args):
+    d = mem_dir()
+    for name in sorted(set(FILES.values())):
+        text = need(d / name)
+        found = find_entry(text, args.id)
+        if found:
+            print(text[slice(*found)].rstrip())
+            return
+    die(f"{args.id} is not live. For older work use memory.py history {args.id}")
+
+
+def history(args):
+    """Only an explicit request can bring backup text into the conversation."""
+    query = args.query.strip()
+    if not query:
+        die("supply an ID or search text")
+    d = mem_dir()
+    validate_paths(d)
+    archive = d / "archive"
+    count = 0
+    for path in sorted(archive.glob("*.md"), reverse=True):
+        text = need(path)
+        if re.fullmatch(r"[SWLH]-\d{4,}", query.upper()):
+            span = find_entry(text, query.upper())
+            if span:
+                print(text[slice(*span)].rstrip())
+                return
+            continue
+        for entry in re.findall(r"^### .*?(?=^### |^## |\Z)", text, re.S | re.M):
+            if query.casefold() in entry.casefold():
+                print(f"{path.name}: {heading(entry)}")
+                count += 1
+                if count == 10:
+                    print("Showing 10 matches. Narrow the search or use history ID for one record.")
+                    return
+    if not count:
+        print("No matching archived entry.")
+
+
+def cutoff_for(days):
+    return dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0) - dt.timedelta(days=days)
+
+
+def record_date(entry, section):
+    """Age closed items from completion and lessons from creation or their latest status change."""
+    status = re.search(r"^- \*\*Status:\*\* (.*)$", entry, re.M)
+    if not status:
+        raise ValueError(f"missing status in {heading(entry)}")
+    status = status.group(1)
+    if section == "Done":
+        if not status.startswith("done "):
+            raise ValueError(f"unexpected status in {heading(entry)}")
+        stamp = status[5:].split(" · ", 1)[0]
+    elif status == "active" or re.fullmatch(r"superseded by L-\d{4,}", status):
+        stamp = entry.split(" · ", 2)[1]
+    elif status.startswith(("promoted to ", "superseded by ")):
+        stamp = status.rsplit(" · ", 1)[-1]
+    else:
+        raise ValueError(f"unexpected learning status in {heading(entry)}")
+    return dt.datetime.strptime(stamp, STAMP)
+
+
+def partition(text, section, cutoff, pending=()):
+    """Collect full entry blocks and keep all text outside them intact."""
+    if section == "Entries":
+        rule_span(text)
+    _, a, b = find_section(text, section)
+    keep, moving = [], []
+    pos = 0
+    for m in re.finditer(r"^### .*?(?=^### |\Z)", text[a:b], re.M | re.S):
+        entry = m.group()
+        match = ENTRY_RE.match(entry)
+        if not match or (match.group(1) == "L") != (section == "Entries") or entry.splitlines()[0].count(" · ") < 4:
+            raise ValueError(f"invalid memory heading: {entry.splitlines()[0][:100]}")
+        stamp = record_date(entry, section)
+        if stamp <= cutoff or entry_id(entry) in pending:
+            moving.append((stamp, entry.rstrip("\n")))
+            keep.append(text[pos:a + m.start()])
+            pos = a + m.end()
+    if not moving:
+        return [], text
+    kept = "".join(keep) + text[pos:]
+    return moving, rebuild_rules(kept) if section == "Entries" else kept
+
+
+def weekly_header(week):
+    return f"# Project memory {week}\n\n## History\n\n"
+
+
+def weekly_records(text, week):
+    """Read only a well-formed weekly backup. A second section could hide IDs from retry checks."""
+    check_markers(text, f"{week}.md")
+    header = weekly_header(week)
+    if (not text.startswith(header) or len(sections(text)) != 1
+            or (text[len(header):] and not ENTRY_RE.match(text[len(header):]))):
+        raise ValueError(f"unexpected backup format in {week}.md")
+    existing = {}
+    for block in entries_in(text, "History"):
+        eid = entry_id(block)
+        match = ENTRY_RE.match(block)
+        if not match or eid in existing or block.splitlines()[0].count(" · ") < 4:
+            raise ValueError(f"invalid or duplicate record in {week}.md")
+        stamp = record_date(block, "Entries" if match.group(1) == "L" else "Done")
+        if stamp.strftime("%G-W%V") != week:
+            raise ValueError(f"wrong week for {eid} in {week}.md")
+        existing[eid] = block.rstrip("\n")
+    return existing
+
+
+def entry_id(block):
+    return block[4:].split(" · ", 1)[0]
+
+
+def fingerprint(block):
+    return hashlib.sha256(block if isinstance(block, bytes) else block.encode("utf-8")).hexdigest()
+
+
+def rotation_head(d):
+    """Identify the checkout before reading any inputs to the rotation."""
+    root = d.parent.parent
+    if not (root / ".git").exists():
+        return "no-git"
+    result = subprocess.run(["git", "--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD"],
+                            cwd=root, text=True, capture_output=True)
+    if result.returncode == 1:
+        return "unborn"
+    if result.returncode:
+        raise ValueError("cannot read Git HEAD for memory rotation")
+    return result.stdout.strip()
+
+
+def read_rotation_journal(d, read=optional_contents):
+    """Return the checkout and pending moves. Older journals were just a map of IDs to moves."""
+    text = read(d / ".state/rotation.json")
+    if text is None:
+        return None, {}
+    data = json.loads(text)
+    origin = None
+    if isinstance(data, dict) and set(data) == {"head", "moves"}:
+        origin, data = data["head"], data["moves"]
+        if not isinstance(origin, str) or not re.fullmatch(r"no-git|unborn|[0-9a-f]{40}(?:[0-9a-f]{24})?", origin):
+            raise ValueError("invalid rotation journal HEAD")
+    if not isinstance(data, dict) or not data:
+        raise ValueError("invalid rotation journal")
+    for eid, record in data.items():
+        if not (re.fullmatch(r"[SWLH]-\d{4,}", eid) and isinstance(record, list) and len(record) == 2
+                and all(isinstance(x, str) for x in record) and re.fullmatch(r"\d{4}-W\d\d", record[0])
+                and re.fullmatch(r"[0-9a-f]{64}", record[1])):
+            raise ValueError("invalid rotation journal entry")
+    return origin, data
+
+
+def pending_moves(d):
+    return read_rotation_journal(d)[1]
+
+
+class RotationSnapshot:
+    """Git and editors do not take the memory lock. Reject stale reads before replacing a file."""
+
+    def __init__(self, d):
+        self.root = d
+        self.head = rotation_head(d)
+        self.versions = {}
+        self.digests = {}
+
+    def remember(self, path, text):
+        self.versions[path] = signature(path) if text is not None else None
+        self.digests[path] = fingerprint(text) if text is not None else None
+
+    def check_head(self):
+        if rotation_head(self.root) != self.head:
+            raise ValueError("HEAD changed during rotation. Retry on the original commit")
+
+    def read(self, path, required=False):
+        before = signature(path) if path.exists() else None
+        text = need(path) if required else optional_contents(path)
+        self.remember(path, text)
+        if before != self.versions[path]:
+            self.check_head()
+            raise ValueError(f"{path.name} changed while reading project memory")
+        return text
+
+    def validate(self, path):
+        validate_paths(self.root)
+        # Before pruning or changing the journal, verify the rest of the batch too.
+        # File signatures avoid rereading every weekly backup for every live file.
+        whole_batch = path.parent == self.root or path.name == "rotation.json"
+        if whole_batch:
+            check_index(self.root)
+        text = optional_contents(path)
+        digest = fingerprint(text) if text is not None else None
+        self.check_head()
+        if digest != self.digests[path]:
+            raise ValueError(f"{path.name} changed during rotation. Reconcile it before retrying")
+        if whole_batch:
+            for other in self.versions:
+                if other != path:
+                    self.check_version(other)
+        self.check_version(path)
+
+    def check_version(self, path):
+        if path.is_symlink() or (signature(path) if path.exists() else None) != self.versions[path]:
+            raise ValueError(f"{path.name} changed during rotation. Reconcile it before retrying")
+
+    def install(self, tmp, path, text):
+        staged = tmp.stat()
+        self.validate(path)
+        os.replace(tmp, path)
+        self.remember(path, text)
+        # A rename can change ctime. The file identity, size and mtime must still match the staged file.
+        size, mtime, _, inode = self.versions[path]
+        if (inode, size, mtime) != (staged.st_ino, staged.st_size, staged.st_mtime_ns):
+            raise ValueError(f"{path.name} changed immediately after replacement. Reconcile it before retrying")
+
+    def replace(self, path, text):
+        token = _rotation.set(self)
+        try:
+            write(path, text)
+        finally:
+            _rotation.reset(token)
+
+
+def archive_locked(d, cutoff, dry_run=False):
+    """Validate the whole batch before writing. Replay partial batches under the same lock."""
+    snapshot = RotationSnapshot(d)
+    origin, pending = read_rotation_journal(d, snapshot.read)
+    previous = {}
+    for eid, (week, digest) in pending.items():
+        previous.setdefault(week, {})[eid] = digest
+    weeks = {week: {} for week in previous}
+    changes, plan = {}, {}
+    for fname, section in (("sync.md", "Done"), ("handoff.md", "Done"), ("learnings.md", "Entries")):
+        path = d / fname
+        text = snapshot.read(path, required=True)
+        check_markers(text, fname)
+        entries, kept = partition(text, section, cutoff, pending)
+        if pending:
+            # A branch switch can restore a pending ID in an open section. Check every heading
+            # that would survive this retry before replacing or clearing the journal.
+            for prefix, number in ENTRY_RE.findall(kept):
+                eid = f"{prefix}-{number}"
+                if eid in pending:
+                    raise ValueError(f"{eid} is still live in {fname}. Reconcile it or return to the original "
+                                     "branch before retrying rotation")
+        if entries:
+            changes[path] = kept
+        for stamp, entry in entries:
+            eid, week = entry_id(entry), stamp.strftime("%G-W%V")
+            record = [week, fingerprint(entry)]
+            if eid in plan or (eid in pending and pending[eid] != record):
+                raise ValueError(f"duplicate or changed record during rotation: {eid}")
+            plan[eid] = record
+            weeks.setdefault(week, {})[eid] = entry
+    if not weeks:
+        return 0
+
+    # Only the original checkout can treat a missing record as already pruned.
+    # A different commit might predate the record, even when the backup matches.
+    missing = pending.keys() - plan.keys()
+    if missing and origin != snapshot.head:
+        eid = min(missing)
+        if origin is None:
+            raise ValueError(f"{eid} is absent and the old journal has no HEAD. Restore the matching "
+                             "record before retrying rotation")
+        raise ValueError(f"{eid} is absent and HEAD changed. Return to {origin} or restore the matching "
+                         "record before retrying rotation")
+
+    folder = d / "archive"
+    backups, week_maxima = {}, {}
+    for week, entries in weeks.items():
+        path = folder / f"{week}.md"
+        text = snapshot.read(path)
+        if text is None:
+            text = weekly_header(week)
+        existing = weekly_records(text, week)
+        for eid, block in existing.items():
+            if eid in plan and (plan[eid][0] != week or entries[eid] != block):
+                raise ValueError(f"conflicting backup for {eid} in {path.name}")
+        for eid, digest in previous.get(week, {}).items():
+            if eid not in plan:
+                # A prior attempt may already have pruned one of the three live files.
+                if eid not in existing or fingerprint(existing[eid]) != digest:
+                    raise ValueError(f"cannot verify interrupted rotation for {eid} in {path.name}")
+        additions = [block for eid, block in entries.items() if eid not in existing]
+        if additions:
+            text = text.rstrip("\n") + "\n\n" + "\n\n".join(additions) + "\n"
+            backups[path] = text
+        # A retry may already have written the week but not its cache entry.
+        week_maxima[path] = maxima(text)
+    if dry_run:
+        return len(plan)
+
+    state = state_dir(d)
+    journal = state / "rotation.json"
+    if plan:
+        folder.mkdir(exist_ok=True)
+        index = archive_index(d, snapshot.read) or {}
+        # A second interruption must keep even the IDs pruned by the first attempt.
+        snapshot.replace(journal, json.dumps({"head": snapshot.head, "moves": {**pending, **plan}}, sort_keys=True))
+        for path, text in backups.items():
+            snapshot.replace(path, text)
+        updates = {path.name: archive_id_entry(path.name, snapshot.versions[path], high)
+                   for path, high in week_maxima.items()}
+        if any(index.get(name) != entry for name, entry in updates.items()):
+            index.update(updates)
+            snapshot.replace(state / "archive-ids.json", json.dumps(index, sort_keys=True))
+        for path, text in changes.items():
+            snapshot.replace(path, text)
+    snapshot.validate(journal)
+    journal.unlink()
+    return len(plan)
+
+
+def rotate(d):
+    with locked(d):
+        archive_locked(d, cutoff_for(KEEP_DAYS))
+
+
+def try_rotate(d):
+    """Read-only summaries must remain available when writing a backup fails."""
+    try:
+        rotate(d)
+    except (OSError, ValueError, SystemExit) as exc:
+        return f"memory: rotation failed ({exc}). Run memory.py check and memory.py archive."
+    return None
 
 
 def archive(args):
+    if not 0 <= args.days <= 365000:
+        die("--days must be between 0 and 365000")
     d = mem_dir()
-    cutoff = dt.datetime.now().astimezone() - dt.timedelta(days=args.days)
     with locked(d):
-        moved = archive_locked(d, cutoff)
-    print(f"archived {moved} entr{'y' if moved == 1 else 'ies'} older than {args.days} days")
-
-
-def archive_locked(d, cutoff):
-    moved = 0
-    for fname in ("sync.md", "handoff.md"):
-        path = d / fname
-        text = need(path)
-        keep = text
-        for e in entries_in(text, "Done"):
-            m = re.search(r"\*\*Status:\*\* done (\d{4}-\d{2}-\d{2} \d{2}:\d{2} [+-]\d{4})", e)
-            if not m or dt.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M %z") > cutoff:
-                continue
-            year = m.group(1)[:4]
-            ap = d / "archive" / f"{year}.md"
-            if not ap.exists():
-                ap.write_text(f"# Archive {year}\n\nFinished sync entries and handoffs, newest first.\n\n## Done\n")
-            write(ap, insert_entry(ap.read_text(), "Done", e))
-            keep = keep.replace(e, "", 1)
-            moved += 1
-        write(path, re.sub(r"\n{3,}", "\n\n", keep))
-    return moved
+        moved = archive_locked(d, cutoff_for(args.days), args.dry_run)
+    verb = "would archive" if args.dry_run else "archived"
+    print(f"{verb} {moved} entr{'y' if moved == 1 else 'ies'} at least {args.days} days old")
 
 
 def import_sync(args):
@@ -585,21 +1055,45 @@ def import_sync(args):
     if not src.exists():
         die(f"{src} not found")
     d = mem_dir()
+    validate_paths(d)
     (d / "archive").mkdir(parents=True, exist_ok=True)
     dest = d / "archive" / f"legacy-{src.stem}-{dt.date.today().isoformat()}.md"
-    shutil.copyfile(src, dest)
-    print(f"copied {src} to {dest} ({len(src.read_text().splitlines())} lines). The original is untouched.")
+    with locked(d):
+        if dest.exists() or dest.is_symlink():
+            die(f"{dest.name} already exists. Keep the previous import or rename the input.")
+        text = src.read_text()
+        write(dest, text)
+    print(f"copied {src} to {dest} ({len(text.splitlines())} lines). The original is untouched.")
 
 
 def check(args):
     d = mem_dir()
+    validate_paths(d)
     problems, warnings = [], []
+    index = archive_index(d)
+    if index is None or any(not valid_id_entry(name, entry) for name, entry in index.items()):
+        warnings.append("The next 'memory.py new' will rebuild invalid entries in archive-ids.json from backups.")
+    try:
+        check_index(d)
+        if pending_moves(d):
+            problems.append("unfinished rotation. Run memory.py archive to retry")
+    except ValueError as e:
+        problems.append(str(e))
     seen = {}
     for p in [d / f for f in ("sync.md", "learnings.md", "handoff.md")] + sorted((d / "archive").glob("*.md")):
         if not p.exists():
             problems.append(f"missing {p.name}")
             continue
-        text = p.read_text()
+        text = need(p)
+        if p.parent == d or re.fullmatch(r"\d{4}-W\d{2}\.md", p.name):
+            try:
+                if p.parent != d:
+                    weekly_records(text, p.stem)
+                else:
+                    check_markers(text, p.name)
+                    partition(text, "Entries" if p.name == "learnings.md" else "Done", cutoff_for(KEEP_DAYS))
+            except ValueError as e:
+                problems.append(f"{p.name}: {e}")
         for k, n in ENTRY_RE.findall(text):
             eid = f"{k}-{n}"
             if eid in seen and not p.name.startswith("legacy-"):
@@ -619,8 +1113,12 @@ def check(args):
 
 
 def main():
+    if sys.argv[1:2] == ["analyze"]:
+        import session_report
+        return session_report.main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("analyze", help="inspect local Codex and Claude Code usage on demand")
     i = sub.add_parser("init")
     i.add_argument("--shared", action="store_true", help="keep the memory in git instead of ignoring it")
     n = sub.add_parser("new")
@@ -648,16 +1146,27 @@ def main():
     pr.add_argument("--to", required=True)
     hk = sub.add_parser("hook")
     hk.add_argument("event", choices=["session-start", "subagent-start", "stop"])
-    sub.add_parser("list")
+    sub.add_parser("list").add_argument("--all", action="store_true")
+    sub.add_parser("show").add_argument("id")
+    sub.add_parser("history").add_argument("query")
     a = sub.add_parser("archive")
-    a.add_argument("--days", type=int, default=14)
+    a.add_argument("--days", type=int, default=KEEP_DAYS)
+    a.add_argument("--dry-run", action="store_true")
     im = sub.add_parser("import-sync")
     im.add_argument("path")
     sub.add_parser("check")
     args = ap.parse_args()
+    if args.cmd in ("new", "take"):
+        for key in ("model", "tool"):
+            value = getattr(args, key)
+            if not value.strip() or len(value) > 120 or "·" in value or not value.isprintable():
+                die(f"--{key} must be one line of up to 120 characters without a middle dot")
     {"init": init, "new": new, "take": take, "done": done, "supersede": supersede, "promote": promote,
-     "hook": hook, "release": release, "list": list_cmd, "archive": archive, "import-sync": import_sync, "check": check}[args.cmd](args)
+     "history": history, "show": show, "hook": hook, "release": release, "list": list_cmd, "archive": archive, "import-sync": import_sync, "check": check}[args.cmd](args)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as exc:
+        die(str(exc))

@@ -1,7 +1,9 @@
 """router.py: which prompts point to which skill, opting out, the hook contract in both tools, failing open."""
 import json
+import runpy
 import shutil
 import unittest
+from unittest import mock
 
 from helpers import KIT, RepoCase
 
@@ -74,6 +76,21 @@ class Router(RepoCase):
     def test_the_user_can_opt_out_of_one_skill(self):
         out = self.hook("prompt", "faz o review mas sem pr-review, só me diz o que acha")
         self.assertNotIn("core:pr-review", out["additionalContext"])
+
+    def test_one_routes_read_per_invocation(self):
+        router = runpy.run_path(str(ROUTER))
+        routes = ROUTER.parents[1] / "routes.json"
+        with mock.patch.object(type(routes), "read_text", return_value=routes.read_text()) as read:
+            self.assertIn("pr-review", router["prompt_text"]("review this branch please"))
+            read.assert_called_once()
+
+    def test_catalog_is_compact_in_both_runtimes(self):
+        for codex in (False, True):
+            for event, limit in (("session-start", 600), ("subagent-start", 1000)):
+                text = self.hook(event, codex=codex)["additionalContext"]
+                self.assertLess(len(text), limit)
+                self.assertIn("project-memory", text)
+                self.assertNotIn("SKILL.md", text)
 
     def test_session_start_lists_the_kit_skills_with_the_rule(self):
         text = self.hook("session-start")["additionalContext"]
