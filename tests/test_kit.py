@@ -188,6 +188,46 @@ class Kit(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("live: FAILED      Made.test_claude", r.stdout)
 
+    def test_calibrate_runs_only_its_folder_and_keeps_its_log_in_the_users_log_folder(self):
+        """`kit test --calibrate` on made-up cases (no model calls): it runs tests/calibrate/ and nothing else, turns
+        the cases on, and names a log file in the user's log folder, which outlives the test run's own state folder."""
+        import json
+        import os
+        folder = self.kit / "tests" / "calibrate"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        (folder / "test_made_up.py").write_text(
+            "import json, os, unittest\n\n\nclass Made(unittest.TestCase):\n    def test_codex(self):\n"
+            "        log = os.environ['AGENT_KIT_CALIBRATION_LOG']\n        os.makedirs(os.path.dirname(log), exist_ok=True)\n"
+            "        open(log, 'a').write(json.dumps({'on': os.environ.get('AGENT_KIT_CALIBRATE'),\n"
+            "                                         'live': os.environ.get('AGENT_KIT_LIVE'),\n"
+            "                                         'state': os.environ['AGENT_KIT_STATE']}) + '\\n')\n")
+        live = self.kit / "tests" / "live"
+        shutil.rmtree(live)
+        live.mkdir()
+        (live / "test_other.py").write_text("import unittest\n\n\nclass Other(unittest.TestCase):\n"
+                                            "    def test_live(self):\n        self.fail('a live eval ran')\n")
+        users = self.tmp / "users-state"
+        r = subprocess.run([sys.executable, str(self.kit / "scripts" / "kit"), "test", "--calibrate"], cwd=self.kit,
+                           capture_output=True, text=True, env={**os.environ, "AGENT_KIT_STATE": str(users)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("live: ok          Made.test_codex", r.stdout)
+        self.assertNotIn("Other", r.stdout)
+        row, = [json.loads(line) for line in (users / "log" / "calibration.jsonl").read_text().splitlines()]
+        self.assertEqual((row["on"], row["live"]), ("1", None))
+        self.assertNotEqual(row["state"], str(users))               # hooks run by the cases still use a throwaway folder
+        self.assertFalse(Path(row["state"]).exists())
+
+    def test_the_real_calibration_cases_are_skipped_without_the_option(self):
+        """The fast suite and `--live` never spend a verifier call on calibration."""
+        import os
+        r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(KIT / "tests" / "calibrate"), "-v"],
+                           capture_output=True, text=True, cwd=KIT,
+                           env={k: v for k, v in os.environ.items() if k != "AGENT_KIT_CALIBRATE"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr.count("skipped 'verifier calibration: run `kit test --calibrate`'"), 2, r.stderr)
+        self.assertIn("OK (skipped=2)", r.stderr)
+
     def test_live_reports_ok_only_for_a_case_unittest_recorded_as_passed(self):
         body = "    def test_claude(self):\n        pass\n"
         class_skip = ("    @classmethod\n    def setUpClass(cls):\n"

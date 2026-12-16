@@ -24,6 +24,7 @@ Commands:
   kit lock plan|status|remove|verify   opt-in: the command guard in root-owned system files (root steps: sudo, by you)
   kit list                     every component, by plugin
   kit test [--pythons]         the kit's own tests (tests/, fake verifier CLIs, no model calls), per Python
+  kit test --calibrate         the real verifiers on planted cases with a known answer (plan quota, about an hour)
   kit codex-agents [--repo P]  copy the generated agents to ~/.codex/agents (or P/.codex/agents)
 """
 import argparse
@@ -492,12 +493,19 @@ def run_tests(args):
     runs only the live evals in tests/live/, which call the real claude and codex CLIs on the plan login. Live exit
     codes: 0 when no case that ran failed (each skipped case is listed as NOT TESTED, and a case marked
     expectedFailure that fails as EXPECTED FAILURE; only `live: ok` means a case passed), 1 on a failure, 2 when no
-    case ran."""
+    case ran. `--calibrate` runs tests/calibrate/ the same way: the real verifiers judge planted cases whose answer is
+    known (tests/calibration.py), about ten verifier calls; each run adds a line to calibration.jsonl in the user's
+    log folder, the one result of a test run that is kept."""
     import tempfile
     state = tempfile.mkdtemp(prefix="kit-test-state-")    # the hooks under test must not write the user's hook log
     try:
         env = {**os.environ, "AGENT_KIT_STATE": state}
-        if args.live:
+        if args.calibrate:
+            kept = Path(os.environ.get("AGENT_KIT_STATE") or Path.home() / ".agent-kit") / "log" / "calibration.jsonl"
+            r = subprocess.run([sys.executable, "-c", LIVE_RUNNER, str(ROOT / "tests" / "calibrate")], cwd=ROOT,
+                               env={**env, "AGENT_KIT_CALIBRATE": "1", "AGENT_KIT_CALIBRATION_LOG": str(kept)})
+            code = r.returncode
+        elif args.live:
             r = subprocess.run([sys.executable, "-c", LIVE_RUNNER, str(ROOT / "tests" / "live")], cwd=ROOT,
                                env={**env, "AGENT_KIT_LIVE": "1"})
             code = r.returncode
@@ -603,6 +611,8 @@ def main():
     t = sub.add_parser("test")
     t.add_argument("--live", action="store_true", help="run the live evals (real models) instead of the fast suite")
     t.add_argument("--pythons", action="store_true", help="run the fast suite once per supported Python found (3.9 up)")
+    t.add_argument("--calibrate", action="store_true",
+                   help="run the real verifiers on planted cases with a known answer, instead of the fast suite")
     c = sub.add_parser("codex-agents")
     c.add_argument("--repo")
     args = ap.parse_args()

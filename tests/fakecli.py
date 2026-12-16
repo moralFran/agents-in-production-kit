@@ -10,6 +10,7 @@ Controlled by environment variables:
   FAKE_NO_OUTPUT=1    codex exits 0 without writing its -o report
   FAKE_APPEND_LATIN1=PATH  the verifier appends a Latin-1 line to PATH in its working copy
   FAKE_WRITE_BINARY=PATH   the verifier writes a small binary file at PATH in its working copy
+  FAKE_ENV_DUMP=FILE  a verification call writes its whole environment to FILE, as JSON
 """
 import json
 import os
@@ -44,6 +45,8 @@ m = re.search(r"Round (\d+) of", prompt)
 rnd = int(m.group(1)) if m else 0
 report = json.loads((Path(os.environ["FAKE_REPORTS"]) / f"round-{rnd}.json").read_text())
 
+if os.environ.get("FAKE_ENV_DUMP"):
+    Path(os.environ["FAKE_ENV_DUMP"]).write_text(json.dumps(dict(os.environ)))
 cap = os.environ.get("FAKE_CAPTURE")
 if cap:
     dest = Path(cap) / f"round-{rnd}"
