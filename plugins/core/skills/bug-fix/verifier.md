@@ -12,6 +12,13 @@ You are in a temporary copy of the repository with the fix applied. Inputs are i
 - `project.md`: the project's rules; `previous-verification.json`: your earlier report, when there is one
 - `unslop.md` and `unslop-patterns.md`: how to write. Apply them to every text field.
 
+## Independent check
+Derive a counterexample and a passing control from the expected behaviour. Change one condition the
+author's test did not cover. Check the actual side effect or executed test, even when the exit code is zero.
+For each reproducible P0 or P1 and each regression, supply a runnable test. Reuse an existing reproducer
+or leave a new test file in this copy. Give its path, command and result in the evidence and `tests_run`. If blocked, explain
+what prevented execution and what remains uncertain. Identify any repeated violation of the same invariant.
+
 ## Answer
 1. `test_reproduces_bug`: does the test fail for the reason in the report, through the same path a user would hit? A
    test that fails for another reason (an import error, a wrong fixture, an assertion on something else) does not

@@ -276,7 +276,128 @@ rendered Change Explorer reports of the same age.
 
 Check the preview, then add `--delete` to the same command to remove the matching folders, including their
 snapshots, diffs and logs. Cleanup skips open runs, runs awaiting a human decision and unfinished reports.
-It leaves `.agent-kit/memory/` and its weekly archives untouched.
+It leaves `.agent-kit/memory/` and its weekly archives untouched. It also leaves `.agent-kit/ledger/`, the small
+record of each run that the scorecard below reads.
+
+## See how the kit is doing in real use
+
+The tests and the live evals check the kit on prepared cases. The scorecard reads what happened in your own
+repositories. Run it from a project directory:
+
+```sh
+python3 ~/agent-kit/scripts/kit scorecard                  # runs per kit version, later outcomes, hook use
+python3 ~/agent-kit/scripts/kit scorecard --log            # every hook run in this repository, one per line
+python3 ~/agent-kit/scripts/kit scorecard --log --all      # the same for every repository
+python3 ~/agent-kit/scripts/kit scorecard --days 30 --json
+```
+
+It writes nothing and calls no model. The plugin's copy is `plugins/core/lib/scorecard.py`. It reads two local
+records:
+
+| Record | Where | What it holds |
+|---|---|---|
+| Run ledger | `.agent-kit/ledger/` in each repository (it ignores itself in git) | One line per review or bug fix: tools, verifier model, kit version, rounds, verdicts and how it ended. For each run, hashes of the lines it added and removed, never the text. |
+| Hook log | `~/.agent-kit/log/hooks.jsonl` (move it with `AGENT_KIT_STATE`) | One line per hook of the kit: when, which hook and event, which tool, repository, branch and session, and what it did. Never the command, the prompt or the text added to the context. |
+
+What the report shows:
+
+- **Per kit version.** Reviews: how they ended, findings raised, the verifier's verdicts, findings the verifier
+  added in round 1. Bug fixes: accepted in round 1 or later, and how often the test did not reproduce the bug. The
+  version is a hash of the plugin's scripts, so a change to the kit starts a new row.
+- **What happened later.** A run is listed when a later accepted bug fix, or a later commit, removes lines it
+  added in the same file. A review hit by a bug fix or by a commit whose subject says fix, bug, revert, hotfix or
+  regression is listed as escaped; a bug fix hit the same way as came back; any other rewrite as rework.
+- **Hook use.** Runs per tool, hook and result, guard denies per rule, and blocks you marked as wrong with
+  `command_guard.py false-block --rule ID`.
+- **Not used, or switched off.** A session that started a kit run and has no hook line, a skill the router pointed
+  at that was not started in that session, hook errors, and changes of the guard policy.
+
+Limits: with few runs the counts show a trend, not a verdict. The later outcomes are signals to look at: a rewrite
+is not always a defect, a renamed file loses its prints, and a problem nobody fixed leaves no trace. A command run
+from inside a script, an alias or another language leaves no hook line. Whether a Codex hook may write to the log
+folder has not been verified; if it may not, Codex lines are missing and those sessions appear under "hooks did
+not run".
+
+## Lock the guard (opt-in)
+
+By default the guard, its policy and the hook that runs it are files you own, so an agent running as you can edit
+or remove them. `kit lock` copies the guard and the policies you name into system folders only root can change, and
+registers it in the settings Claude Code and Codex read from the system. Changing or removing it then needs `sudo`.
+
+```sh
+python3 ~/agent-kit/scripts/kit lock plan --repo ~/my-app     # builds the bundle, prints its SHA-256 and the root command
+python3 ~/agent-kit/scripts/kit lock status                   # intact, current, in use?
+python3 ~/agent-kit/scripts/kit lock verify --live            # the real tools try a blocked command (plan quota)
+python3 ~/agent-kit/scripts/kit lock remove                   # prints the root command that removes it
+```
+
+No code of the kit's checkout runs as root. `plan` builds a tar bundle from the committed `HEAD`, never from the
+working tree: a standalone installer (standard library only), the guard and the two modules it loads, the policies,
+the hook settings, and a list with the SHA-256 of each file. The root command it prints has this form, and you run it
+in your own terminal:
+
+```sh
+sudo /bin/sh -c 'set -eu; d=$(/usr/bin/mktemp -d /var/tmp/agent-kit-lock.XXXXXX); trap "/bin/rm -rf $d" EXIT; /bin/cp "$1" "$d/bundle.tar"; echo "$2  $d/bundle.tar" | /usr/bin/shasum -a 256 -c - >/dev/null; /bin/mkdir "$d/x"; /usr/bin/tar -xf "$d/bundle.tar" -C "$d/x"; "$3" -I -S "$d/x/install.py" install "$2"' agent-kit-lock <bundle> <sha256> <python>
+```
+
+Only system programs run until the bundle is checked: the bundle is copied into a folder only root can write, its
+SHA-256 is compared with the one `plan` printed, and only then does the installer run, from that copy. Compare the
+command with the one above, and look inside the bundle if you want: `shasum -a 256 <bundle>`, `tar -tvf <bundle>`,
+`tar -xOf <bundle> install.py | less`. On Linux the check uses `/usr/bin/sha256sum -c -`.
+
+| What | Where (macOS; Linux in brackets) |
+|---|---|
+| The guard and the two modules it loads | `/Library/AgentKit/core/` (`/opt/agent-kit/core/`) |
+| One policy per repository, copied from its `.agent-kit/guard.json` | `/Library/AgentKit/policies/` |
+| The installer, for `remove` | `/Library/AgentKit/bin/lock_admin.py` |
+| Every file with its SHA-256, the commit and the state | `/Library/AgentKit/MANIFEST.json` |
+| An empty lock file, so that one install or removal runs at a time; it stays after `remove` | `/Library/AgentKit.lock` |
+| Claude Code hook | `/Library/Application Support/ClaudeCode/managed-settings.d/50-agent-kit.json` (`/etc/claude-code/...`) |
+| Codex hook, and hooks kept on | `/etc/codex/hooks.json`, `/etc/codex/requirements.toml` |
+
+How it behaves:
+
+- The locked copy applies only the locked policies, from the folder it sits in (no environment variable moves it);
+  the plugin's guard applies those and the repository's `guard.json`. A repository file can add rules, never remove
+  a locked one.
+- The locked copy runs with an empty environment, under a Python that only root can change, in isolated mode, and runs
+  no git. On macOS that Python is the one of Apple's command line tools (`xcode-select --install`), called directly:
+  `/usr/bin/python3` is a shim that runs whatever `DEVELOPER_DIR` or the selected Xcode names. `plan` refuses when there
+  is no such Python, and `status` checks it. When the manifest says a policy is
+  missing or changed, or that an install did not finish, it blocks in that repository instead of allowing. When the
+  manifest itself is missing, damaged or incomplete, it blocks in every repository, because nothing can say which ones
+  are locked. `kit lock status` then prints the way back. Its command deletes only files whose content is exactly what a
+  bundle in `~/.agent-kit/lock/` had for that path. Settings that run the guard but hold something else too come first:
+  you take the kit's hook out by hand. Everything else is only named. Keep the bundles: without them nothing is proven.
+- Repositories locked before stay locked with their rules until you name them again (`--repo`, re-read from their
+  current `guard.json`) or drop them (`--unlock`). A linked worktree follows its main checkout; lock the main one.
+- A repository is the folder on disk, however its path is typed (case, accents, links). If you move it, unlock the old
+  path and lock the new one.
+- The rules also hold for a command that goes into a locked repository from another folder: `cd /repo && git push`,
+  `git -C ~/repo push`, `make -C ../repo deploy`.
+- A bundle is tied to the state it was planned against: if another install or removal ran in between, it refuses
+  and asks you to plan again, so an older plan never drops what a newer one locked.
+- Install checks every target before its first write and stops when one exists and is not a file a manifest lists
+  as the kit's: a link, a folder, another tool's settings, a file edited after install, or an identical file that
+  was already there. A system link on the way (`/etc` is `/private/etc` on macOS) is followed only when root owns
+  it. The manifest is written first, so an interrupted install or unlock shows in `status` and finishes when you
+  run the same command again. Until it finishes, a repository that the bundle unlocks stays blocked.
+- The locked copy applies only the policies the manifest lists, so a broken policy of one repository blocks only
+  that repository.
+- One install or removal runs at a time. A second one waits up to 10 seconds, then stops without writing.
+- `remove` runs the root-owned copy of the installer. It removes only files still as installed. A hook setting
+  edited since is kept, and so is the guard it calls, until you deal with it and run `remove` again.
+- Neither `--unlock` nor `remove` reports success while a file it should delete stays because it was edited after
+  install: each names the file and exits with an error. Check it, delete it by hand, and run the command again.
+
+What it does not do: the guard still reads command text, so a script, an alias or another language gets past it; a
+copy of the repository at another path has no locked policy; a folder passed in a variable (`cd "$DIR" && git push`,
+from outside) is not followed; your credentials stay what they are; and the hook log
+is written by your own processes, so it stays editable. `verify --live` counts a block only for a CLI that exited
+cleanly and a hook line that carries the token of its own command. It gives Claude Code a session hook that answers an
+explicit allow and leaves proof that it ran, so it measures whether the locked deny wins. For Codex it measures a deny against hooks that stay
+silent: an extra Codex hook would need its own approval. Whether Codex honours `onFailure` in `/etc/codex/hooks.json`
+is not documented.
 
 ## What the hooks do
 
@@ -295,6 +416,14 @@ and for what to check when a release call times out.
 
 If `python3` is missing from PATH, the guard cannot start and every shell command is blocked until it is back.
 
+Every hook leaves a line in the [hook log](#see-how-the-kit-is-doing-in-real-use). The log never changes what a
+hook does: when it cannot be written, the hook answers as before.
+
+To try a change to the guard's parser on real commands, put the new version next to `command_guard.py` as
+`command_guard_candidate.py` (git ignores that name here). The hook then asks both, and only the current guard
+decides. A command on which they disagree is kept in `~/.agent-kit/log/guard-shadow.jsonl`, the one file that
+holds commands, so it can become a regression test. Remove the candidate to end the trial.
+
 ## Develop
 
 ```
@@ -304,6 +433,7 @@ python3 scripts/kit new agent core reviewer -d "Reviews a diff for correctness b
 python3 scripts/kit new workflow core audit-todos -d "Finds and triages every TODO in the repository"
 python3 scripts/kit build && python3 scripts/kit check
 python3 scripts/kit test                                  # fake CLIs and throwaway repositories, no model calls
+python3 scripts/kit test --pythons                        # the same, once per Python from 3.9 found here
 python3 scripts/kit test --live                           # real claude and codex on your plan login, minutes per case
 python3 scripts/kit list
 ```
@@ -335,7 +465,7 @@ plugins/<plugin>/
   lib/                                 code shared by the skills' scripts
 docs/                                  guides (guardrails for agentic workflows)
 templates/                             what `kit new` copies
-scripts/kit                            scaffold, build, check, test, list
+scripts/kit                            scaffold, build, check, test, list, analyze, scorecard, lock
 tests/                                 the kit's own tests
 ```
 

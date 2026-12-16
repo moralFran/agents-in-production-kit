@@ -29,14 +29,14 @@ ROUTED = [
     ("o app crashou no login, corrige", "bug-fix"),
     ("o teste falhou de novo, conserta", "bug-fix"),
 ]
-# real prompts that fired a skill before the 10/12 tightening, plus the reviewer's example: no skill should be named
-NOT_A_SKILL = ["Review my new project", "vou revisar jaja obrigado", "vou dar um ultimo review ainda no video",
-               "ainda vou terminar a revisao final aqui tb", "qual o proximo possivel video ? PR reviews ?",
-               "ok entao isso e uma falha grave nossa no preparo do experimento",
-               "Ficou uma regressão de legenda no corte 2", "deve ser algum erro de digitação no título",
-               "quero mudar a feature do thumbnail", "manda a spec pro Francisco ler",
-               "olha esse código e me explica o que ele faz", "this will not work with the old API, use v2",
-               "analisa o diff e me diz o tamanho"]
+# Synthetic cases for broad keywords and non-action requests: no skill should be named.
+NOT_A_SKILL = ["Review this project overview", "vou revisar o resumo amanhã", "o review do vídeo fica para a próxima semana",
+               "a revisão final do relatório ainda está pendente", "o próximo artigo vai explicar PR reviews?",
+               "o preparo do exemplo teve uma falha",
+               "a legenda apresentou uma regressão na versão de demonstração", "há um erro de digitação no rótulo",
+               "quero mudar a feature da imagem de capa", "envie a spec para a pessoa responsável pela revisão",
+               "explique a função deste código de exemplo", "this example will not work with the previous API, use the current version",
+               "qual é o tamanho deste diff?"]
 QUIET = ["renomeia essa variável, sem skill", "just do it: rename x to y", "não precisa de skill, só responde",
          "fix the typo, no skills"]
 

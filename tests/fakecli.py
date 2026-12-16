@@ -36,7 +36,7 @@ if any("Reply with the single word OK" in a for a in args):
     print("OK")
     sys.exit(0)
 if os.environ.get("FAKE_FAIL"):
-    print("fake verifier failure", file=sys.stderr)
+    print(os.environ.get("FAKE_STDERR", "fake verifier failure"), file=sys.stderr)
     sys.exit(1)
 
 workdir = Path(args[args.index("-C") + 1]) if "-C" in args else Path.cwd()
@@ -68,3 +68,4 @@ if name == "codex":
         Path(args[args.index("-o") + 1]).write_text(json.dumps(report))
 else:
     print(json.dumps({"type": "result", "is_error": False, "structured_output": report}))
+sys.exit(int(os.environ.get("FAKE_EXIT_CODE", "0")))      # a report and then an error exit

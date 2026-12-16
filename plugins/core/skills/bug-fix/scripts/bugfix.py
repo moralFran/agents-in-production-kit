@@ -30,6 +30,8 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL.parent.parent / "lib"))
+import ledger  # noqa: E402
+import testrun  # noqa: E402
 import xvendor as xv  # noqa: E402
 
 xv.PROG = "bugfix"
@@ -72,6 +74,73 @@ def save_state(d, st):
     (d / "state.json").write_text(json.dumps(st, indent=2) + "\n")
 
 
+def reproducer(args):
+    """(plan, the text to show) of --test-cmd or --test-step-json; dies (exit 2) before anything runs if refused."""
+    text = args.test_cmd if args.test_cmd is not None else args.test_step_json
+    try:
+        plan = testrun.convert_command(text) if args.test_cmd is not None else testrun.plan_from_json(text)
+        problem = testrun.reproducer_problem(plan)
+        if problem:
+            raise problem
+    except testrun.Refused as e:
+        die(f"`{text}` cannot prove a red or a green: {e}")
+    return plan, text
+
+
+def suite_plan(meta, when):
+    """The profile's full-suite plan, or None; dies (exit 2) before anything runs if it is refused."""
+    try:
+        return testrun.plan_from_profile(meta)
+    except testrun.Refused as e:
+        die(f"the profile's full suite cannot be run ({when}): {e}")
+
+
+def stored_plan(st):
+    """The reproducer of a run: the stored plan, or the command of a run started before plans existed."""
+    try:
+        kept = st.get("test_plan")
+        if isinstance(kept, dict):
+            return testrun.plan_from_stored(kept)
+        return testrun.plan_from_json(kept) if kept else testrun.convert_command(st["test_cmd"])
+    except testrun.Refused as e:
+        die(f"this run's test command can no longer be run ({e}); start a new run")
+
+
+def red_result(run):
+    """(ids that failed, "") when the run is a red the kit can bind to its tests, else (None, why)."""
+    failed = run.failed_step
+    if failed is None:
+        bad = next((r for r in run if r.problem), None)
+        if bad:
+            return None, f"step {run.index(bad) + 1} gave no reliable result: {bad.problem}"
+        if not any(c.outcome in ("pass", "fail") for r in run if r.step.evidence == "pytest" for c in r.cases):
+            return None, "it ran no test (every case was skipped)"
+        return None, "passes"
+    n = run.index(failed) + 1
+    if xv.timed_out(failed.code):
+        return None, f"step {n} did not finish in the time limit"
+    for r in run[:-1]:
+        if r.problem:
+            return None, f"step {run.index(r) + 1} gave no reliable result: {r.problem}"
+    if failed.step.evidence != "pytest":
+        return None, (f"step {n} (`{testrun.describe(failed.step)}`) failed with exit {failed.code} before a test "
+                      "could show the bug: it proves no test")
+    if failed.problem:
+        return None, f"step {n} gave no reliable result: {failed.problem}"
+    ids = [c.id for c in failed.cases if c.outcome == "fail"]
+    unknown = [c.id for c in failed.cases if c.outcome == "fail" and not c.files]
+    if unknown:
+        return None, (f"step {n}: the kit cannot tell which file holds {unknown[0]}, so it could not keep that test from "
+                      "changing before green")
+    if not ids:
+        errors = [c.id for c in failed.cases if c.outcome == "error"]
+        return None, (f"step {n} exits {failed.code}, but no test failed: "
+                      + (f"{len(errors)} error(s) ({errors[0]}...), such as a file that does not load or a fixture "
+                         "that does not exist" if errors else "nothing in its report failed")
+                      + ". Run only the test that shows the bug, and make it fail")
+    return ids, ""
+
+
 def start(args):
     root = xv.repo_root()
     if not xv.ref_exists(root, "HEAD"):
@@ -79,6 +148,8 @@ def start(args):
     head = git("rev-parse", "HEAD", cwd=root)
     meta, _, _ = xv.trusted_profile(root, head)
     host, verifier = args.host, xv.other(args.host)
+    plan, shown = reproducer(args)                      # every plan is checked before any project process runs
+    suite_plan(meta, "verify would refuse it after the fix")
     xv.require_verifier(verifier, host, "pr_review.py doctor")
     slug = re.sub(r"[^a-z0-9]+", "-", (args.title or "bug").lower()).strip("-")[:40] or "bug"
     d = xv.new_run_dir(root, f"bugfix-{slug}")
@@ -92,29 +163,38 @@ def start(args):
         die("no change since HEAD: write the failing test first, then run start")
     timeout = meta["timeout_minutes"] * 60
     with xv.copy_of(shadow, s_red, meta, root, prefix="bugfix-red-") as wt:
-        code, out = xv.run_isolated(args.test_cmd, wt, meta, timeout, protect=[root])
-    # red means the test ran to the end and failed. A command stopped at the time limit, or one the shell could not
-    # start, proves nothing about the bug: recording it as red would accept any test that hangs or has a typo
-    no_result = (f"did not finish in {meta['timeout_minutes']} minutes" if xv.timed_out(code) else
-                 "could not be run (the shell did not find it or could not execute it)" if code in (126, 127) else "")
-    if no_result:
+        run = xv.run_plan(plan, wt, timeout, meta, protect=[root])
+        # the files that hold the failed tests, and the conftest.py files above them, may not change before green,
+        # even when they were already committed
+        sources = sorted({f for c in (run[-1].cases if run else ()) for held in c.files
+                          for f in [held] + [(up / "conftest.py").as_posix() for up in Path(held).parents]
+                          if (wt / f).is_file() or (wt / f).is_symlink()})
+    # red means a test ran to the end and failed: its ids are kept, and green needs those same ids to pass. A step
+    # stopped at the time limit, a program that is not there, a file that does not load or a report that is missing
+    # proves nothing about the bug
+    ids, why = red_result(run)
+    out = run.transcript()
+    if ids is None and why == "passes":
         shutil.rmtree(d)
-        die(f"`{args.test_cmd}` {no_result}, so it did not fail: this is not a reproduced bug. A test for a hang needs "
-            f"its own short time limit and a failing assertion; otherwise fix the command, or raise "
-            f"`timeout_minutes` in the profile.\n{out}", EXIT_NO_RESULT)
-    if code == 0:
+        die(f"`{shown}` passes without the fix, so it does not reproduce the bug. Make the test fail for the reported "
+            f"reason first.\n{out}", EXIT_GREEN_BEFORE)
+    if ids is None:
         shutil.rmtree(d)
-        die(f"`{args.test_cmd}` passes without the fix, so it does not reproduce the bug. Make the test fail for "
-            f"the reported reason first.\n{out}", EXIT_GREEN_BEFORE)
-    (d / "red.txt").write_text(f"$ {args.test_cmd}\n(exit {code})\n{out}\n")
+        die(f"`{shown}` is not a reproduced bug: {why}.\n{out}", EXIT_NO_RESULT)
+    step = len(run)
+    (d / "red.txt").write_text(f"$ {shown}\n(exit {run.code})\nfailed before the fix (step {step}): {', '.join(ids)}\n{out}\n")
     (d / "test.diff").write_bytes(shadow.patch(head_snap, s_red))
     shutil.copyfile(SKILL / "bug-template.md", d / "bug.md")
-    st = {"host": host, "verifier": verifier, "session": xv.current_session(), "title": args.title or "", "test_cmd": args.test_cmd,
+    st = {"host": host, "verifier": verifier, "session": xv.current_session(), "title": args.title or "", "test_cmd": shown,
+          "test_plan": plan.stored(), "red_step": step, "red_ids": ids, "red_sources": sources,
           "head": head, "head_snapshot": head_snap, "s_red": s_red, "red_files": red_files,
-          "snapshots": [], "round": 0, "status": "red", "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+          "snapshots": [], "round": 0, "status": "red", "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+          "kit": ledger.kit_version(), "verifier_model": xv.verifier_model(verifier)}
     save_state(d, st)
+    xv.ledger_record(root, d, "bug-fix", st)
     print(f"run: {d}")
-    print(f"red: `{args.test_cmd}` fails before the fix (exit {code}); files in the red state: {', '.join(red_files)}")
+    print(f"red: `{shown}` fails before the fix (exit {run.code}): {', '.join(ids)}; files in the red state: "
+          f"{', '.join(red_files)}")
     print(f"next: fill {d / 'bug.md'}, fix the code without changing those files, then run: bugfix.py verify")
 
 
@@ -162,6 +242,30 @@ def render(d, st, report, disc, green_out, suite):
             ["", "Decide each item. The author's reasoning is in bug.md; the verifier's evidence is in BUGFIX.md."]) + "\n")
 
 
+def green_problem(st, run):
+    """Why the green run is not proof that the fix works (the same ids that failed now pass, every step succeeded), or
+    ""."""
+    failed = run.failed_step
+    if failed is not None:
+        n = run.index(failed) + 1
+        return ("did not finish in the time limit" if xv.timed_out(failed.code) else
+                f"still fails at step {n} (exit {failed.code})")
+    bad = next((r for r in run if r.problem), None)
+    if bad:
+        return f"gave no reliable result at step {run.index(bad) + 1}: {bad.problem}"
+    ids, k = st.get("red_ids"), st.get("red_step")
+    if not ids:                                             # a run from before ids were kept: it cannot be proven
+        return "cannot be checked: this run kept no test ids; start a new run"
+    if not k or k > len(run):
+        return f"did not run step {k}, where the test failed"
+    cases = run[k - 1].cases
+    wrong = [(i, testrun.outcome_of(cases, i)) for i in ids if testrun.outcome_of(cases, i) != "pass"]
+    if wrong:
+        return ("did not pass the test that failed before the fix: "
+                + ", ".join(f"{i} is {o}" + (" (skipped)" if o == "skip" else "") for i, o in wrong))
+    return ""
+
+
 def verify(args):
     root = xv.repo_root()
     d = run_dir(root, args.run)
@@ -175,7 +279,7 @@ def verify(args):
     if shadow.same_tree(s_fix, st["s_red"]):
         die("nothing changed since start: fix the code first")
     changed_since_red = set(shadow.names(st["s_red"], s_fix))
-    touched = [f for f in st["red_files"] if f in changed_since_red]
+    touched = [f for f in sorted(set(st["red_files"]) | set(st.get("red_sources") or [])) if f in changed_since_red]
     if touched:
         die(f"these files changed after the test was shown failing: {', '.join(touched)}. A test must not be "
             "adjusted to pass. If the change is intended, put the fix aside, run `bugfix.py start` again to prove "
@@ -183,22 +287,25 @@ def verify(args):
     timeout = meta["timeout_minutes"] * 60
     n = st["round"] + 1
     t0 = time.time()
+    plan = stored_plan(st)
+    splan = suite_plan(meta, "fix the profile")                   # both plans checked before any process runs
     with xv.copy_of(shadow, s_fix, meta, root, prefix="bugfix-green-") as wt:
-        code, green_out = xv.run_isolated(st["test_cmd"], wt, meta, timeout, protect=[root])
-        (d / "green.txt").write_text(f"$ {st['test_cmd']}\n(exit {code})\n{green_out}\n")
-        if code != 0:
-            how = "did not finish in the time limit" if xv.timed_out(code) else f"still fails (exit {code})"
-            print(f"green: `{st['test_cmd']}` {how} after the fix; no verifier call, no round used.\n{green_out}")
-            sys.exit(EXIT_WORK)
-        suite_cmd = meta.get("test_command") or ""
-        suite = "no test_command in the profile"
-        suite_failed = False
-        if suite_cmd:
-            scode, sout = xv.run_isolated(suite_cmd, wt, meta, timeout, protect=[root])
-            (d / "suite.txt").write_text(f"$ {suite_cmd}\n(exit {scode})\n{sout}\n")
-            suite_failed = scode != 0
-            suite = f"`{suite_cmd}` " + ("passes" if not suite_failed else "did not finish in the time limit"
-                                         if xv.timed_out(scode) else f"fails (exit {scode})")
+        run = xv.run_plan(plan, wt, timeout, meta, protect=[root])
+    green_out = run.transcript()
+    (d / "green.txt").write_text(f"$ {st['test_cmd']}\n(exit {run.code})\n{green_out}\n")
+    missing = green_problem(st, run)
+    if missing:
+        print(f"green: `{st['test_cmd']}` {missing} after the fix; no verifier call, no round used.\n{green_out}")
+        sys.exit(EXIT_WORK)
+    suite_cmd, suite = (splan.text if splan else ""), "no test_command in the profile"
+    suite_state = "none"
+    if splan:
+        # a copy of its own: the green run's leftovers must not decide the suite
+        with xv.copy_of(shadow, s_fix, meta, root, prefix="bugfix-suite-") as wt:
+            srun = xv.run_plan(splan, wt, timeout, meta, protect=[root])
+        suite_state, why = xv.suite_verdict(srun)
+        suite = f"`{suite_cmd}` {why}"
+        (d / "suite.txt").write_text(f"$ {suite_cmd}\n(exit {srun.code})\n{srun.transcript()}\nsuite: {why}\n")
     (d / "fix.diff").write_bytes(shadow.patch(st["s_red"], s_fix))
     # the verifier gets its own copy of the same snapshot: in the copy the tests ran in, what they wrote would land
     # in its patch as if it had written it, and its own checks would start from the tests' leftovers
@@ -216,13 +323,18 @@ def verify(args):
         prompt = ((SKILL / "verifier.md").read_text() +
                   f"\n\n## This run\n- Round {n} of at most {MAX_ROUNDS}.\n- You are {st['verifier']}; the fix was "
                   f"written by the other vendor's model.\n- The reproducing test command: `{st['test_cmd']}`.\n"
+                  f"- The tests that failed before the fix and pass now: {', '.join(st.get('red_ids') or [])}.\n"
                   "- Inputs are in `.verify-input/` in the current directory.\n- Reply with the JSON report only.\n")
         print(f"round {n}: green confirmed; {st['verifier']} is checking the test and the fix "
               f"(timeout {meta['timeout_minutes']} min)...", flush=True)
         try:
             report = xv.run_verifier(st["verifier"], wt, prompt, VERIFY_SCHEMA, meta, d, timeout)
         except subprocess.TimeoutExpired:
-            die(f"the verifier did not finish in {meta['timeout_minutes']} minutes")
+            xv.verifier_failed(root, d, "bug-fix", st, "timeout",
+                               f"the verifier did not finish in {meta['timeout_minutes']} minutes; no round was used",
+                               f"{meta['timeout_minutes']} min")
+        except xv.VerifierFailure as e:
+            xv.verifier_failed(root, d, "bug-fix", st, e.kind, f"{e}; no round was used, run verify again", e.detail)
         (d / f"round-{n}.verify.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         patch = xv.changed_files(wt, s_fix)
         if patch.strip():
@@ -234,13 +346,23 @@ def verify(args):
         disc.append("the verifier says the fix does not address the root cause")
     disc += [f"regression: {g['title']} ({g['location']})" for g in report["regressions"]]
     disc += [f"{c['priority']} concern: {c['title']}" for c in report["concerns"] if c["priority"] in ("P0", "P1")]
-    if suite_failed and not report["suite_failures_preexisting"]:
+    if suite_state == "no-result":
+        disc.append(f"the full suite gave no reliable result ({suite})")
+    elif suite_state == "fails-unproven":                   # no test shows what failed, so it cannot be waived
+        disc.append(f"the full suite fails on the fixed state, in a step the kit cannot certify ({suite})")
+    elif suite_state == "fails" and not report["suite_failures_preexisting"]:
         disc.append(f"the full suite fails on the fixed state ({suite})")
     st["round"] = n
     st["snapshots"].append(s_fix)
     st["status"] = "accepted" if not disc else ("human_gate" if n >= MAX_ROUNDS else "work")
-    st.setdefault("history", []).append({"round": n, "secs": round(time.time() - t0), "open_items": len(disc)})
+    st.setdefault("history", []).append({"round": n, "secs": round(time.time() - t0), "open_items": len(disc),
+                                         "test_reproduces_bug": bool(report["test_reproduces_bug"]),
+                                         "root_cause_fixed": bool(report["root_cause_fixed"]),
+                                         "regressions": len(report["regressions"]), "concerns": len(report["concerns"]),
+                                         "verifier_model": xv.verifier_model(st["verifier"])})
+    st["verifier_model"] = xv.verifier_model(st["verifier"])   # the model this round ran, if the setting changed
     save_state(d, st)
+    xv.ledger_record(root, d, "bug-fix", st, None, xv.run_prints(shadow, st["s_red"], s_fix))
     render(d, st, report, disc, green_out, suite)
     print(f"round {n} done in {round(time.time() - t0)} s: {len(disc)} open item(s)")
     for x in disc:
@@ -269,7 +391,9 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
     s.add_argument("--host", required=True, choices=["claude", "codex"])
-    s.add_argument("--test-cmd", required=True, help="runs only the new reproducing test")
+    how = s.add_mutually_exclusive_group(required=True)
+    how.add_argument("--test-cmd", help="runs only the new reproducing test: pytest calls joined by `&&`")
+    how.add_argument("--test-step-json", help='the same as declared steps: {"v": 1, "steps": [...]}')
     s.add_argument("--title")
     v = sub.add_parser("verify")
     v.add_argument("--run")

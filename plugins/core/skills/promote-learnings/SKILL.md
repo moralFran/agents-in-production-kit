@@ -25,7 +25,7 @@ Prefer the first option that can actually catch the mistake:
 | **Test** | the mistake produces wrong behaviour a test can observe | a test that sends percent=150 and expects a 400 |
 | **Lint or static check** | a code pattern is always wrong here | a lint rule banning `print` in production code |
 | **Check script in CI or a hook** | a process step gets skipped | a pre-commit check that the version stamp changed when `firestore.rules` changed |
-| **One line in AGENTS.md / CLAUDE.md** | it is a judgment rule no tool can check | "Firestore Rules deploys need Francisco's consent for that exact deploy" |
+| **One line in AGENTS.md / CLAUDE.md** | it is a judgment rule no tool can check | "Firestore Rules deploys need the project maintainer's approval for that exact deployment" |
 | **Keep as a learning** | too new or too narrow to enforce yet | |
 
 Merge duplicates first: `memory.py supersede L-0003 --by L-0009`, keeping the sharper rule.

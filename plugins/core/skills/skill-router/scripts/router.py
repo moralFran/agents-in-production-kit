@@ -16,11 +16,13 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 SKILLS = SKILL.parent
 sys.path.insert(0, str(SKILLS.parent / "lib"))
+import hooklog  # noqa: E402
 import xvendor as xv  # noqa: E402  (shared profile parser)
 
 
@@ -111,14 +113,21 @@ HOOK_EVENTS = {"session-start": "SessionStart", "subagent-start": "SubagentStart
 def hook(event):
     """Fails open but never in silence: an error does not block the prompt or the session, and the hook says so to the
     user and to the agent instead of leaving them without the skill rule unknowingly."""
+    started, payload, root = time.time(), {}, None
+
+    def note(result):                                     # the hook log: where the router ran and what it pointed at
+        hooklog.record("router", HOOK_EVENTS[event], payload, result, started, root)
     try:
         try:
             payload = json.loads(sys.stdin.read() or "{}")
         except ValueError:
             payload = {}                                  # an unreadable payload has no prompt to route
         cwd = payload.get("cwd") or os.getcwd()
-        if routing_off(repo_root(cwd if os.path.isdir(cwd) else os.getcwd())):
+        root = repo_root(cwd if os.path.isdir(cwd) else os.getcwd())
+        if routing_off(root):
+            note({"result": "off"})
             return
+        skills = []
         if event == "session-start":
             text = session_text()
         elif event == "subagent-start":
@@ -126,8 +135,13 @@ def hook(event):
         else:
             prompt = payload.get("prompt") or payload.get("user_prompt") or ""
             text = prompt_text(prompt) if isinstance(prompt, str) and prompt.strip() else ""
+            if text and isinstance(prompt, str):
+                skills = [r["skill"] for r in matches(prompt)[:3]]
         emit(HOOK_EVENTS[event], text)
+        sys.stdout.flush()
+        note({"result": "context" if text else "silent", "chars": len(text), **({"skills": skills} if skills else {})})
     except Exception as e:                                # a hint must never block the user's prompt
+        note({"result": "error", "error": type(e).__name__})
         why = f"{type(e).__name__}: {e}"
         print(f"skill-router: {why}", file=sys.stderr)
         warning = (f"agent-kit: the skill-router hook failed ({why[:300]}), so the rule to use the installed skills "

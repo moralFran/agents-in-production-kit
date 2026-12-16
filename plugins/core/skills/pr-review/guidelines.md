@@ -10,6 +10,17 @@ Both reviewers follow this file: the author of the review and the second reviewe
   says otherwise.
 - The project profile (`.agent-kit/project.md`) overrides these guidelines where they conflict.
 
+## Results that look right and are not
+Whatever the axis, check these when the change touches them; each one has let a wrong result pass as a good one:
+- **Amounts:** a number is checked with its unit, currency and period, not alone. A test that accepts `500` for
+  "500 per year" when the code says "per month" passes; ask for one near miss that changes only the unit.
+- **Evals and graders:** the answer key, expected outputs and grader prompts must not be reachable by the system
+  under test (its context, its files, its tools), or the score measures copying.
+- **Searches:** a search piped to `head` (or cut by a limit) can hide the one match that matters. Count the matches
+  first, or limit the search to code and tests, before concluding that something is unused.
+- **Test runs:** a suite that ran zero tests proves nothing, whatever its exit code; compare the tests that ran with
+  the ones expected.
+
 ## The four axes
 
 ### 1. Clean code and clean architecture (`clean-code`)

@@ -49,9 +49,13 @@ uses the base branch's version.
 
 ## 2. Write the review
 1. Read `guidelines.md`, then the diff and the code around every change: callers, tests, the data touched.
-2. Run the project's test and lint commands from the profile when they exist. Note anything already failing.
+2. State the invariant at risk. Derive an adversarial case and a passing control from the contract.
+   Vary one condition the existing tests miss. Run both before changing code and record which cases
+   actually ran. Run the project's test and lint commands from the profile when they exist.
 3. Write `<run>/findings.json` in the format of `guidelines.md`, with every finding `"status": "open"`. Each finding
-   needs evidence another engineer can check. Unslop every text field before you run `verify`.
+   needs evidence another engineer can check. For each reproducible P0 or P1, include a runnable regression
+   test, its control, the command and observed results in `evidence`. In a read-only review, deliver the
+   test separately. Unslop every text field before you run `verify`.
 
 ## 3. Verify
 ```
@@ -91,11 +95,19 @@ Read `round-N.verify.md` and handle every open item:
 - **missed P0/P1:** add it as a new finding (next free id) if it holds; if not, add it as `withdrawn` with your reason,
   so the verifier sees your answer.
 - **confirmed finding with a priority listed in the profile's `fix_priorities`** (default P0 to P2): fix the code.
-  Make the smallest change that resolves it, run the relevant tests and lint, then set `"status": "fixed"`, list the
-  files in `fix_files` and describe the change in `response`. If the verifier wrote a test that reproduces the
-  problem, you will find it in `round-N.verifier-files.patch`; adopt it if it fits the project.
+  Inspect `round-N.verifier-files.patch` for independent tests. Keep the reproducer and control. Make
+  the smallest change that resolves the cause and rerun the same cases. Compare each result with its
+  baseline. A new failure blocks the fix. For a recurring failure, replay the test on a known bad
+  snapshot or inject the fault in a disposable copy. Check that the intended assertion fails.
+  Run relevant tests and lint, then set `"status": "fixed"`,
+  list the files in `fix_files` and record the change, attempts and before/after evidence in `response`.
 - **fix incomplete or regressed, or a new regression:** fix it the same way.
 - Leave P3 suggestions unfixed unless the profile says otherwise.
+
+Count distinct corrections per invariant, even across finding IDs and local retries. After two failed
+corrections to the same invariant, stop patching. Present the counterexamples, the shared assumption
+and a design alternative with its trade-offs. Get a design decision before another patch. Infrastructure
+retries do not count. Keep the three-round limit and honor exit 20 immediately.
 
 Respect the profile: no edits to off-limits areas, and no commits unless allowed. Unslop the fields you changed.
 Then run `pr_review.py verify` again.
@@ -125,6 +137,11 @@ the command checks that all of it can go (every folder readable and writable, no
 run that fails the check is left whole. A removal that still stops halfway (a Linux `chattr +i` file, a disk error)
 is reported as `FAILED`, with what is left kept under the run's name. In both cases, and when the runs folder
 cannot be read or written, the command exits 1. It never touches `.agent-kit/memory/`. Show the user the preview and delete only when they ask.
+
+**The record that stays:** `start` and every `verify` also write one line to `.agent-kit/ledger/runs.jsonl` (tools,
+verifier model, kit version, rounds, verdicts, status) and the hashes of the lines the change added and removed. The
+ledger ignores itself in git and outlives the run folder. `python3 <plugin>/lib/scorecard.py`, run in the
+repository, reads it. When the ledger cannot be written the review goes on and says so.
 
 ## 6. Human gate
 After the third verification, if disagreements remain, stop changing code. Show the user every item in

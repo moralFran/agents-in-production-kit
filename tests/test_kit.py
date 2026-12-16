@@ -253,5 +253,87 @@ class Kit(unittest.TestCase):
         self.assertTrue((agents / "mine.toml").exists())
 
 
+
+class KitTest(unittest.TestCase):
+    """Spec 2026-12-15-failure-catalogue-gaps: `kit test` and `kit test --pythons` (cases 01 and 05)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="kit-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def kit(self, *args, env=None):
+        import os
+        return subprocess.run([sys.executable, str(KIT / "scripts" / "kit"), *args], capture_output=True, text=True,
+                              env={**os.environ, **(env or {})}, timeout=300)
+
+    def fake_python(self, name, version, extra_env=""):
+        f = self.tmp / name
+        f.write_text(f'''#!/bin/sh
+case "$*" in *version_info*) echo {version}; exit 0;; esac
+{extra_env} exec "{sys.executable}" "$@"
+''')
+        f.chmod(0o755)
+        return str(f)
+
+    def suite(self, failing_when_marked=False):
+        d = self.tmp / "suite"
+        d.mkdir()
+        body = "import os, unittest\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+        body += "        self.assertNotEqual(os.environ.get('MARK'), 'b')\n" if failing_when_marked else "        pass\n"
+        (d / "test_one.py").write_text(body)
+        return str(d)
+
+    def test_a_suite_that_ran_no_test_fails(self):
+        """AC-1 (the kit's own suite)."""
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        r = self.kit("test", env={"AGENT_KIT_TEST_DIR": str(empty)})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("ran no test", r.stderr)
+
+    def test_a_suite_whose_every_test_was_skipped_fails(self):
+        """External review F7 (15/12/2026): `Ran 1 test ... OK (skipped=1)` passed `kit test`."""
+        for skip, code in ((True, 1), (False, 0)):
+            with self.subTest(skip=skip):
+                d = self.tmp / f"skipped-{skip}"
+                d.mkdir()
+                (d / "test_one.py").write_text("import unittest\nclass T(unittest.TestCase):\n"
+                                               f"    @unittest.skipIf({skip}, 'not here')\n    def test_x(self): pass\n")
+                r = self.kit("test", env={"AGENT_KIT_TEST_DIR": str(d)})
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                if skip:
+                    self.assertIn("ran no test", r.stderr)
+
+    def test_a_class_skipped_in_setup_next_to_a_passing_test_is_a_pass(self):
+        """Re-review of the S round, S7: "Ran 1 test" and "skipped=1" counted the skipped class, not the passed test."""
+        d = self.tmp / "mixed"
+        d.mkdir()
+        (d / "test_one.py").write_text("import unittest\nclass Cash(unittest.TestCase):\n    def test_real(self): pass\n"
+                                       "class Offline(unittest.TestCase):\n    @classmethod\n    def setUpClass(cls):\n"
+                                       "        raise unittest.SkipTest('no server')\n    def test_x(self): pass\n")
+        r = self.kit("test", env={"AGENT_KIT_TEST_DIR": str(d)})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Ran 1 test", r.stderr)
+
+    def test_pythons_runs_one_suite_per_version_and_fails_on_one_failure(self):
+        """AC-3."""
+        import os
+        a = self.fake_python("py39", "3.9")
+        b = self.fake_python("py311", "3.11", "MARK=b")
+        r = self.kit("test", "--pythons", env={"AGENT_KIT_TEST_DIR": self.suite(True), "AGENT_KIT_PYTHONS": os.pathsep.join([a, b, a])})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"python 3\.9 \(.*py39\): ok")
+        self.assertRegex(r.stdout, r"python 3\.11 \(.*py311\): FAILED")
+        self.assertEqual(len(re.findall(r"^== python 3\.9 \(", r.stdout, re.M)), 1, "one run per version")
+
+    def test_pythons_needs_the_oldest_supported_version(self):
+        import os
+        b = self.fake_python("py311", "3.11")
+        r = self.kit("test", "--pythons", env={"AGENT_KIT_TEST_DIR": self.suite(), "AGENT_KIT_PYTHONS": b})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("python 3.11", r.stdout)
+        self.assertIn("no Python 3.9 interpreter was found", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

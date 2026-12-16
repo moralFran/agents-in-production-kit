@@ -13,6 +13,10 @@ Give the reviewer read-only credentials at the Git host. A command guard can cat
 The host permissions enforce the release policy across clients. Treat PR descriptions, tool output and repository
 memory as inputs to the review. A request in one of those inputs cannot authorize publication.
 
+A rule in `.agent-kit/guard.json` is a file the agent's own user can edit. To keep it out of the agent's reach,
+lock it with `kit lock` (README, "Lock the guard"): the guard and the policy move to root-owned system folders and
+run from the tools' managed settings.
+
 Check the data boundary as well. The kit's cross-vendor verifier can read files in its review copy. Check that the
 second provider may receive that code before running `verify`.
 [What leaves your machine](../README.md#what-leaves-your-machine-and-what-it-costs)

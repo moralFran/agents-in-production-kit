@@ -36,8 +36,9 @@ Measure before and after a change, on real prompts (a JSON list of strings; keep
 python3 <skill folder>/scripts/router.py measure prompts.json
 ```
 On 744 real prompts (10/12/2026) the combinations name a skill for 12 of them (2%), down from 58 with single words,
-whose hits were mostly unrelated ("vou revisar jaja", "regressão de legenda"). Add each false positive you find to
-`NOT_A_SKILL` in `tests/test_router.py`, then run `kit test`.
+whose hits were mostly unrelated. Synthetic examples of these cases include "vou revisar o resumo amanhã" and
+"a legenda apresentou uma regressão". Add a synthetic case for each false positive to `NOT_A_SKILL` in
+`tests/test_router.py`, preserving the words and intent that triggered the route, then run `kit test`.
 
 ## Limits
 The hooks steer the agent; they cannot force a skill call. If the agent skips a fitting skill, the session-start rule

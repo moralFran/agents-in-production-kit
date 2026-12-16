@@ -47,6 +47,7 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL.parent.parent / "lib"))
+import hooklog  # noqa: E402
 import xvendor as xv  # noqa: E402  (shared profile parser)
 KEEP_DAYS = 7
 CONTEXT_LIMIT = 3200
@@ -603,6 +604,8 @@ def hook(args):
     decision. Output is held back until the hook finishes, so a failure never leaves half an answer on stdout."""
     out, err = io.StringIO(), io.StringIO()
     why = ""
+    started = dt.datetime.now().timestamp()
+    HOOK_SEEN.clear()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             run_hook(args)
@@ -612,9 +615,13 @@ def hook(args):
     except Exception as e:
         why = f"{type(e).__name__}: {e}"
     sys.stderr.write(err.getvalue())
+    event = {**HOOK_EVENTS, "stop": "Stop"}[args.event]
     if not why:
         sys.stdout.write(out.getvalue())
+        sys.stdout.flush()
+        hooklog.record("memory", event, HOOK_SEEN.get("payload"), hook_result(out.getvalue()), started, HOOK_SEEN.get("root"))
         return
+    hooklog.record("memory", event, HOOK_SEEN.get("payload"), {"result": "error"}, started, HOOK_SEEN.get("root"))
     print(f"memory: hook skipped ({why}); run `memory.py check`", file=sys.stderr)
     warning = (f"agent-kit: the project memory hook failed ({why[:300]}), so this "
                f"{'stop was not checked for open work' if args.event == 'stop' else 'session started without the project memory (shared rules, who is doing what, handoffs)'}"
@@ -627,12 +634,29 @@ def hook(args):
     print(json.dumps(reply))
 
 
+HOOK_SEEN = {}          # the payload and the repository of the hook that is running, for its line in the hook log
+
+
+def hook_result(printed):
+    """What a memory hook did, from what it printed: nothing (memory not set up, or nothing to say), context added
+    for the agent (and how much), or a stop held back for open work."""
+    try:
+        reply = json.loads(printed) if printed.strip() else {}
+    except ValueError:
+        reply = {}
+    if reply.get("decision") == "block":
+        return {"result": "block"}
+    text = (reply.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+    return {"result": "context", "chars": len(text)} if text else {"result": "silent"}
+
+
 def run_hook(args):
     try:
         payload = json.loads(sys.stdin.read() or "{}")
     except ValueError:
         payload = {}
     root = hook_root(payload)
+    HOOK_SEEN.update(payload=payload, root=root)
     d = root / ".agent-kit" / "memory"
     missing = [f for f in ("sync.md", "learnings.md", "handoff.md") if not (d / f).exists()]
     if len(missing) == 3:

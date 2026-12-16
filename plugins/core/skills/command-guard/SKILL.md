@@ -82,6 +82,24 @@ the parser cannot read is blocked as a whole; rewrite it more simply.
    ```
 4. Show the user the policy and the check results before saving it.
 
+## What it records
+In a repository with a policy, every decision leaves one line in the user's hook log
+(`~/.agent-kit/log/hooks.jsonl`): time, repository, branch, tool, session, allow or deny, and the rule. Never the
+command. `python3 <plugin>/lib/scorecard.py` shows the denies per rule, and `--log` prints the lines.
+
+- A block that was wrong: `command_guard.py false-block --rule <id> [--note "why"]`. Several for one rule mean the
+  rule needs work.
+- A new parser on trial: save it next to the script as `command_guard_candidate.py`. The hook asks both and only
+  the current one decides; commands on which they disagree are kept in `guard-shadow.jsonl` for regression tests.
+
+## Lock it (opt-in)
+The guard, `guard.json` and the hook are the user's own files, so an agent can edit them. When the user wants the
+rules out of an agent's reach, `kit lock` installs the guard and a copy of the policy in root-owned system folders
+and registers it in Claude Code's managed settings and Codex's system hooks (README, "Lock the guard"). Run
+`python3 <kit>/scripts/kit lock plan --repo <repo>` and show the user the plan. The user runs the printed root command
+in their own terminal; it checks the bundle's SHA-256 with system tools before any code of the bundle runs. Never ask
+for the password, never run `sudo` yourself, and never change the printed command.
+
 ## Pair it with the tools' own rules
 The hook is one layer. For a rule that must hold, also add it where the tools enforce it themselves:
 - **Claude Code:** `deny` rules in `.claude/settings.json` (a deny wins over any allow, in any settings file);

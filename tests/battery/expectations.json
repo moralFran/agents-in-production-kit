@@ -1,0 +1,226 @@
+{
+ "about": "D1 v1, R-10. The 59 historical, contract and migration IDs are mandatory. A change permits only a completed historical assertion to differ. All named replacements must pass. Missing, skipped, duplicated, errored, unexpected or infrastructure results on either side invalidate the comparison.",
+ "frozen": true,
+ "baseline": "7f3178b0c4b5785a (the S round)",
+ "files": [
+  "frozen/review_s.py",
+  "frozen/review_aux.py",
+  "frozen/review_steps.py",
+  "frozen/adapted.py",
+  "frozen/review_state.py",
+  "frozen/review_gates.py",
+  "test_contract.py",
+  "test_migrations.py"
+ ],
+ "ids": {
+  "review_s::Review.test_S1_private_tmp": {
+   "finding": "S1",
+   "priority": "P1"
+  },
+  "review_s::Review.test_S1_control": {
+   "kind": "change",
+   "reason": "S1: both $PWD and $TMPDIR forms are refused at step 1 (variable). Two direct pytest steps share setup input in a private temp directory.",
+   "requires": [
+    "test_migrations::Migrations.test_S1_S2_refused",
+    "test_migrations::Migrations.test_S1_S2_native"
+   ]
+  },
+  "review_s::Review.test_S2_replay": {
+   "finding": "S2",
+   "priority": "P1"
+  },
+  "review_s::Review.test_S2_control": {
+   "kind": "change",
+   "reason": "S2: both source forms are refused at step 1 (shell-builtin). The declared input stays 10 after the first test changes the source file.",
+   "requires": [
+    "test_migrations::Migrations.test_S1_S2_refused",
+    "test_migrations::Migrations.test_S1_S2_native"
+   ]
+  },
+  "review_s::Review.test_S3_lookup": {
+   "finding": "S3",
+   "priority": "P1"
+  },
+  "review_s::Review.test_S3_control": {
+   "kind": "change",
+   "reason": "S3/F2: `> result.log` is refused before anything runs (redirection), not judged as no summary",
+   "requires": [
+    "test_migrations::Migrations.test_S3_F2_refused",
+    "test_migrations::Migrations.test_S3_F2_native"
+   ]
+  },
+  "review_s::Review.test_S4_pipe": {
+   "finding": "S4",
+   "priority": "P1"
+  },
+  "review_s::Review.test_S4_control": {
+   "kind": "change",
+   "reason": "S4 (AC-1 and AC-8): refuse both spellings at step 1 (nested-shell) before setup. The old control requires a verifier round. A direct failing suite still blocks acceptance.",
+   "requires": [
+    "test_migrations::Migrations.test_S4_S5_refused",
+    "test_migrations::Migrations.test_S4_S5_native"
+   ]
+  },
+  "review_s::Review.test_S5_verbose": {
+   "finding": "S5",
+   "priority": "P1"
+  },
+  "review_s::Review.test_S5_control": {
+   "kind": "change",
+   "reason": "S5 (AC-1 and AC-8): refuse both spellings at step 1 (substitution) before setup. The old control requires a verifier round. A direct failing suite still blocks acceptance.",
+   "requires": [
+    "test_migrations::Migrations.test_S4_S5_refused",
+    "test_migrations::Migrations.test_S4_S5_native"
+   ]
+  },
+  "review_s::Review.test_S6_tap_skipped": {
+   "finding": "S6",
+   "priority": "P1",
+   "kind": "change",
+   "reason": "S6 approved by owner. TAP with no adapter may exit 0 as an opaque suite, explicitly unproven at doctor and verify. Never red/green evidence. Nonzero blocks even if the verifier requests a waiver.",
+   "requires": [
+    "test_migrations::Migrations.test_S6_unproven"
+   ]
+  },
+  "review_s::Review.test_S6_control": {},
+  "review_aux::Aux.test_S7_mixed": {
+   "finding": "S7",
+   "priority": "P2"
+  },
+  "review_aux::Aux.test_S7_control": {},
+  "review_aux::Aux.test_S8_gitignored": {
+   "finding": "S8",
+   "priority": "P2"
+  },
+  "review_aux::Aux.test_S8_control": {},
+  "review_steps::Steps.test_S9_nested": {
+   "finding": "S9",
+   "priority": "P2"
+  },
+  "review_steps::Steps.test_S9_control": {},
+  "review_steps::Steps.test_S10_exec": {
+   "finding": "S10",
+   "priority": "P2"
+  },
+  "review_steps::Steps.test_S10_control": {},
+  "adapted::Runner.test_F1_subshell": {
+   "finding": "F1",
+   "priority": "P1"
+  },
+  "adapted::Runner.test_F1_control": {
+   "kind": "change",
+   "reason": "F1: `set -e` is a shell builtin (shell-builtin); two direct steps replace it",
+   "requires": [
+    "test_migrations::Migrations.test_F1_refused",
+    "test_migrations::Migrations.test_F1_native"
+   ]
+  },
+  "adapted::Runner.test_F1_fixed": {},
+  "adapted::Runner.test_F2_no_summary": {
+   "finding": "F2",
+   "priority": "P1"
+  },
+  "adapted::Runner.test_F2_control": {
+   "kind": "change",
+   "reason": "S3/F2: `> result.log` is refused before anything runs (redirection)",
+   "requires": [
+    "test_migrations::Migrations.test_S3_F2_refused",
+    "test_migrations::Migrations.test_S3_F2_native"
+   ]
+  },
+  "adapted::Runner.test_F2_fixed": {},
+  "review_state::Lock.test_F3_relative_chain": {
+   "finding": "F3",
+   "priority": "P1"
+  },
+  "review_state::Lock.test_F3_control": {},
+  "review_state::Lock.test_F9_admin_drift": {
+   "finding": "F9",
+   "priority": "P2"
+  },
+  "review_state::Lock.test_F9_control": {},
+  "review_state::Records.test_F4_other_head": {
+   "finding": "F4",
+   "priority": "P2"
+  },
+  "review_state::Records.test_F4_control": {},
+  "review_state::Records.test_F5_indent": {
+   "finding": "F5",
+   "priority": "P2"
+  },
+  "review_state::Records.test_F5_control": {},
+  "review_state::Records.test_F5_negative_control": {},
+  "review_gates::Checks.test_F6_malformed": {
+   "finding": "F6",
+   "priority": "P2"
+  },
+  "review_gates::Checks.test_F6_control": {},
+  "review_gates::Checks.test_F6_refuted": {},
+  "review_gates::Checks.test_F7_skipped": {
+   "finding": "F7",
+   "priority": "P2"
+  },
+  "review_gates::Checks.test_F7_control": {},
+  "review_gates::Checks.test_F8_project_file_only": {
+   "finding": "F8",
+   "priority": "P2"
+  },
+  "review_gates::Checks.test_F8_control": {},
+  "test_contract::Contract.test_A1_target_skipped": {
+   "finding": "A1",
+   "priority": "P1"
+  },
+  "test_contract::Contract.test_A1_target_control": {},
+  "test_contract::Contract.test_A1_parameter_replaced": {
+   "finding": "A1",
+   "priority": "P1"
+  },
+  "test_contract::Contract.test_A1_parameter_control": {},
+  "test_contract::Contract.test_A2_suite_inherits_marker": {
+   "finding": "A2",
+   "priority": "P1"
+  },
+  "test_contract::Contract.test_A2_suite_control": {},
+  "test_contract::Contract.test_A3_refusal_before_setup": {
+   "finding": "A3",
+   "priority": "P2"
+  },
+  "test_contract::Contract.test_A3_setup_control": {},
+  "test_migrations::Migrations.test_S1_S2_refused": {
+   "finding": "S1",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_S1_S2_native": {
+   "finding": "S1",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_S3_F2_refused": {
+   "finding": "S3",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_S3_F2_native": {
+   "finding": "S3",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_S4_S5_refused": {
+   "finding": "S4",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_S4_S5_native": {
+   "finding": "S4",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_F1_refused": {
+   "finding": "F1",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_F1_native": {
+   "finding": "F1",
+   "priority": "P1"
+  },
+  "test_migrations::Migrations.test_S6_unproven": {
+   "finding": "S6",
+   "priority": "P1"
+  }
+ }
+}

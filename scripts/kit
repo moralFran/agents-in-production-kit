@@ -20,8 +20,10 @@ Commands:
   kit build                    regenerate the Codex files
   kit check                    names, TODO descriptions, generated files up to date, `claude plugin validate`
   kit analyze                  analyze local model usage for the current project
+  kit scorecard                what the kit did in the current project: runs per kit version, later outcomes, hooks
+  kit lock plan|status|remove|verify   opt-in: the command guard in root-owned system files (root steps: sudo, by you)
   kit list                     every component, by plugin
-  kit test                     the kit's own tests (tests/, fake verifier CLIs, no model calls)
+  kit test [--pythons]         the kit's own tests (tests/, fake verifier CLIs, no model calls), per Python
   kit codex-agents [--repo P]  copy the generated agents to ~/.codex/agents (or P/.codex/agents)
 """
 import argparse
@@ -429,18 +431,94 @@ if not ok and not ran:
 """
 
 
+MIN_PYTHON = (3, 9)
+
+
+# The fast suite through unittest's own discovery and output, counting the tests that passed: "Ran N" counts tests that
+# never ran (a class skipped in setUpClass), and "skipped" counts classes, so neither can say whether a test passed.
+SUITE_RUNNER = r"""
+import sys, unittest
+start = sys.argv[1]
+passed = [0]
+class Result(unittest.TextTestResult):
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        passed[0] += 1
+suite = unittest.defaultTestLoader.discover(start, top_level_dir=start)
+result = unittest.TextTestRunner(resultclass=Result).run(suite)
+sys.exit(1 if not result.wasSuccessful() else 0 if passed[0] else 5)
+"""
+
+
+def run_suite(python, env):
+    """The fast suite under `python`. It fails when no test passed (none found, or every one skipped): a run that
+    checked nothing must not look green. AGENT_KIT_TEST_DIR (the kit's own tests) points it at another folder."""
+    start = os.environ.get("AGENT_KIT_TEST_DIR") or str(ROOT / "tests")
+    p = subprocess.Popen([python, "-c", SUITE_RUNNER, start], cwd=ROOT, env=env, stderr=subprocess.PIPE, text=True,
+                         errors="replace")
+    for line in p.stderr:
+        sys.stderr.write(line)
+    code = p.wait()
+    if code == 5:
+        print("kit test: the suite ran no test (every test was skipped or none was found), so nothing was checked",
+              file=sys.stderr)
+        return 1
+    return code
+
+
+def interpreters():
+    """{(major, minor): path} of the Pythons to test with: /usr/bin/python3, python3.9 to python3.15 on PATH and the
+    current one, one per version, from MIN_PYTHON up. AGENT_KIT_PYTHONS (a PATH-style list) replaces the search."""
+    given = os.environ.get("AGENT_KIT_PYTHONS")
+    found = given.split(os.pathsep) if given else \
+        ["/usr/bin/python3", *[shutil.which(f"python3.{n}") or "" for n in range(9, 16)], sys.executable]
+    out = {}
+    for c in found:
+        if not c or not os.path.exists(c):
+            continue
+        try:
+            r = subprocess.run([c, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], capture_output=True,
+                               text=True, timeout=30)
+            v = tuple(int(x) for x in r.stdout.strip().split("."))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if len(v) == 2 and v >= MIN_PYTHON and v not in out:
+            out[v] = c
+    return dict(sorted(out.items()))
+
+
 def run_tests(args):
-    """Fast suite (fake CLIs, no model calls) by default; `--live` runs only the live evals in tests/live/, which
-    call the real claude and codex CLIs on the plan login. Live exit codes: 0 when no case that ran failed (each
-    skipped case is listed as NOT TESTED, and a case marked expectedFailure that fails as EXPECTED FAILURE; only
-    `live: ok` means a case passed), 1 on a failure, 2 when no case ran."""
-    if args.live:
-        env = {**os.environ, "AGENT_KIT_LIVE": "1"}
-        r = subprocess.run([sys.executable, "-c", LIVE_RUNNER, str(ROOT / "tests" / "live")], cwd=ROOT, env=env)
-    else:
-        r = subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-t",
-                            str(ROOT / "tests")], cwd=ROOT)
-    sys.exit(r.returncode)
+    """Fast suite (fake CLIs, no model calls) by default; `--pythons` runs it once per supported Python found; `--live`
+    runs only the live evals in tests/live/, which call the real claude and codex CLIs on the plan login. Live exit
+    codes: 0 when no case that ran failed (each skipped case is listed as NOT TESTED, and a case marked
+    expectedFailure that fails as EXPECTED FAILURE; only `live: ok` means a case passed), 1 on a failure, 2 when no
+    case ran."""
+    import tempfile
+    state = tempfile.mkdtemp(prefix="kit-test-state-")    # the hooks under test must not write the user's hook log
+    try:
+        env = {**os.environ, "AGENT_KIT_STATE": state}
+        if args.live:
+            r = subprocess.run([sys.executable, "-c", LIVE_RUNNER, str(ROOT / "tests" / "live")], cwd=ROOT,
+                               env={**env, "AGENT_KIT_LIVE": "1"})
+            code = r.returncode
+        elif args.pythons:
+            found, results = interpreters(), []
+            for version, python in found.items():
+                print(f"== python {version[0]}.{version[1]} ({python})", flush=True)
+                results.append((version, python, run_suite(python, env)))
+            print()
+            for (major, minor), python, rc in results:
+                print(f"python {major}.{minor} ({python}): {'ok' if rc == 0 else 'FAILED'}")
+            missing = MIN_PYTHON not in found
+            if missing:
+                print(f"no Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]} interpreter was found: the oldest supported version "
+                      "was not tested")
+            code = 1 if missing or not results or any(rc for _, _, rc in results) else 0
+        else:
+            code = run_suite(sys.executable, env)
+    finally:
+        shutil.rmtree(state, ignore_errors=True)
+    sys.exit(code)
 
 
 # ------------------------------------------------------------------------------------------------ codex-agents
@@ -492,6 +570,18 @@ def codex_agents(args):
 
 
 def main():
+    if sys.argv[1:2] == ["lock"]:
+        sys.path.insert(0, str(PLUGINS / "core/lib"))
+        import lock
+        return lock.main(sys.argv[2:])
+    if sys.argv[1:2] == ["scorecard"]:
+        sys.path.insert(0, str(PLUGINS / "core/lib"))
+        import scorecard
+        return scorecard.main(sys.argv[2:])
+    if sys.argv[1:2] == ["gate"]:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import gate
+        return gate.main(sys.argv[2:])
     if sys.argv[1:2] == ["analyze"]:
         sys.path.insert(0, str(PLUGINS / "core/skills/project-memory/scripts"))
         import session_report
@@ -499,6 +589,9 @@ def main():
     ap = argparse.ArgumentParser(prog="kit", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("analyze", help="inspect local Codex and Claude Code usage on demand")
+    sub.add_parser("scorecard", help="runs per kit version, later outcomes and hook use, from the local records")
+    sub.add_parser("lock", help="opt-in: install the command guard where only root can change it (see `kit lock -h`)")
+    sub.add_parser("gate", help="release gate: the frozen battery on the previous and this version (see `kit gate -h`)")
     n = sub.add_parser("new")
     n.add_argument("kind", choices=["plugin", "skill", "agent", "workflow"])
     n.add_argument("plugin")
@@ -509,6 +602,7 @@ def main():
     sub.add_parser("list")
     t = sub.add_parser("test")
     t.add_argument("--live", action="store_true", help="run the live evals (real models) instead of the fast suite")
+    t.add_argument("--pythons", action="store_true", help="run the fast suite once per supported Python found (3.9 up)")
     c = sub.add_parser("codex-agents")
     c.add_argument("--repo")
     args = ap.parse_args()
@@ -517,4 +611,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())     # analyze, scorecard, lock and gate return their exit code

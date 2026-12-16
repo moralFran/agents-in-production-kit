@@ -11,6 +11,7 @@ from pathlib import Path
 from helpers import KIT, PR_REVIEW, PROFILE, RepoCase, finding, report, verdict
 
 sys.path.insert(0, str(KIT / "plugins" / "core" / "lib"))
+import testrun  # noqa: E402
 import xvendor as xv  # noqa: E402
 
 
@@ -811,10 +812,11 @@ class Isolation(RepoCase):
 
     def test_doctor_runs_the_tests_in_a_copy_and_cannot_write_into_the_checkout(self):
         target = self.repo / "doctor-escaped.txt"
-        cmd = f"{{ echo x > '{target}'; }} 2>/dev/null; test -f app.py && echo ran-in-$(basename $(pwd))"
-        self.replace_base_profile(PROFILE.replace("python3 -c 'print(42)'", cmd))
+        self.write("escape.py", f"import os\ntry:\n    open({str(target)!r}, 'w').write('x')\nexcept OSError:\n    pass\n"
+                                "if os.path.exists('app.py'):\n    print('ran-in-' + os.path.basename(os.getcwd()))\n")
+        self.replace_base_profile(PROFILE.replace("python3 -c 'print(42)'", "python3 escape.py"))
         r = self.pr("doctor", "--host", "claude", "--run-tests")
-        self.assertIn("(trusted profile): exit 0", r.stdout, r.stdout + r.stderr)
+        self.assertIn("(trusted profile): passes", r.stdout, r.stdout + r.stderr)
         self.assertIn("ran-in-repo", r.stdout)                            # the copy has the project's files
         self.assertFalse(target.exists(), "the doctor's test command wrote into the user's checkout")
         self.assertEqual(len(self.worktrees()), 1)                        # no extra worktree left behind
@@ -860,12 +862,12 @@ class Isolation(RepoCase):
         """Told apart by the start mark, never by words in the output, in both directions."""
         real = xv.run_argv
         self.addCleanup(setattr, xv, "run_argv", real)
-        xv.run_argv = lambda argv, cwd, timeout, env=None: (1, "bwrap: Can't mount proc on /newroot/proc")
+        xv.run_argv = lambda argv, cwd, timeout, env=None, **more: (1, "bwrap: Can't mount proc on /newroot/proc")
         with self.assertRaises(SystemExit):                               # nothing ran: never a red test
             xv.run_isolated("python3 -c 'raise SystemExit(1)'", self.repo, {"timeout_minutes": 1}, 60)
 
-        def started_then_failed(argv, cwd, timeout, env=None):
-            self.assertTrue(argv[-1].startswith(xv.STARTED), argv[-1])    # the mark is the command's own first line
+        def started_then_failed(argv, cwd, timeout, env=None, **more):
+            self.assertEqual((argv[-1], xv.STARTED in argv), ("run-tests", True))   # an outer sh marks the start
             Path(env["AGENT_KIT_STARTED"]).write_text("started")
             return 7, "FAILED test_x: setting up uid map: Permission denied"      # the test's own words
         xv.run_argv = started_then_failed
@@ -1040,6 +1042,46 @@ class Isolation(RepoCase):
 
 
 class Timeout(RepoCase):
+    @unittest.skipUnless(shutil.which("pytest"), "needs the pytest CLI")
+    def test_uncaptured_pytest_can_reach_atexit_with_an_inherited_pipe(self):
+        self.write("test_worker.py", """import atexit, subprocess, sys
+from pathlib import Path
+
+def test_worker():
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)'])
+    def cleanup():
+        child.terminate()
+        child.wait(timeout=2)
+        Path('cleaned').touch()
+    atexit.register(cleanup)
+    assert child.poll() is None
+    Path('passed').touch()
+""")
+        rc, out = xv.run_shell("pytest -qs test_worker.py", self.repo, 3, env=self.env)
+        self.assertTrue((self.repo / "passed").exists(), out)
+        self.assertEqual((rc, (self.repo / "cleaned").exists()), (0, True), out)
+        self.assertIn("1 passed", out)
+
+    def test_background_test_completes_even_after_its_shell_exits(self):
+        self.write("test_slow.py", "import time, unittest\nfrom pathlib import Path\n"
+                   "class Slow(unittest.TestCase):\n"
+                   "    def test_slow(self):\n"
+                   "        time.sleep(0.45)\n        Path('finished').touch()\n        self.fail('late')\n")
+        self.write("test_fast.py", "import unittest\nclass Fast(unittest.TestCase):\n    def test_fast(self): pass\n")
+        cmd = "python3 -m unittest test_slow & python3 -m unittest test_fast"
+        code, out = xv.run_shell(cmd, self.repo, 30, env=self.env)
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.repo / "finished").exists(), out)
+        with self.assertRaises(testrun.Refused) as e:                     # as a test command it is refused
+            testrun.convert_command(cmd)
+        self.assertEqual(e.exception.code, "shell-operator")
+
+    def test_background_timeout_after_shell_exit_stops_the_worker(self):
+        code, out = xv.run_shell("(touch started; sleep 0.65; touch late) &", self.repo, 0.2, env=self.env)
+        time.sleep(0.85)
+        self.assertTrue((self.repo / "started").exists())
+        self.assertEqual((xv.timed_out(code), (self.repo / "late").exists()), (True, False), out)
+
     def test_a_timeout_stops_the_processes_the_command_started(self):
         # the shell used to be killed alone: a worker it had started went on running and writing after "timed out"
         marker = self.tmp / "late.txt"
@@ -1470,6 +1512,15 @@ class Doctor(RepoCase):
         self.assertIn("[FAIL] project profile", r.stdout)
         self.assertIn("[FAIL] verifier CLI (claude)", r.stdout)
 
+    def test_a_test_command_that_ran_no_test_is_not_ready(self):
+        """Review of 15/12, P1: a suite that runs zero tests passed the doctor. pytest says it selected none."""
+        self.replace_base_profile(PROFILE.replace("python3 -c 'print(42)'", "pytest -q test_none.py -k nothing_matches"))
+        self.write("test_none.py", "def test_a(): pass\n")
+        r = self.pr("doctor", "--host", "claude", "--run-tests")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("selected no test", r.stdout)
+        self.assertNotIn("doctor: ready", r.stdout)
+
     def test_run_tests_uses_the_trusted_profile(self):
         marker = self.repo / "branch-command-ran"
         self.write(".agent-kit/project.md", PROFILE.replace("print(42)", f"open('{marker}', 'w')"))
@@ -1492,7 +1543,8 @@ class Doctor(RepoCase):
         self.write(".agent-kit/project.md", PROFILE.replace("test_command: \"python3 -c 'print(42)'\"\n", ""))
         self.git("commit", "-q", "-am", "the branch removes the test command")
         r = self.pr("doctor", "--host", "claude", "--run-tests")
-        self.assertIn("(trusted profile): exit 3", r.stdout, r.stdout + r.stderr)
+        self.assertIn("(trusted profile): fails at step 1", r.stdout, r.stdout + r.stderr)
+        self.assertIn("exit 3", r.stdout)
         self.assertEqual(r.returncode, 1)                                 # not "ready"
         self.assertNotIn("doctor: ready", r.stdout)
 
@@ -1500,9 +1552,9 @@ class Doctor(RepoCase):
         self.git("branch", "-m", "main", "trunk")
         r = self.pr("doctor", "--host", "claude", "--run-tests")
         self.assertIn("not run: no trusted base", r.stdout)
-        self.assertNotIn("(trusted profile): exit", r.stdout)
+        self.assertNotIn("(trusted profile): passes", r.stdout)
         r = self.pr("doctor", "--host", "claude", "--run-tests", "--base", "trunk")
-        self.assertIn("(trusted profile): exit 0", r.stdout)
+        self.assertIn("(trusted profile): passes", r.stdout)
 
     def test_failing_test_command(self):
         self.write(".agent-kit/project.md", (self.repo / ".agent-kit/project.md").read_text()
@@ -1510,6 +1562,216 @@ class Doctor(RepoCase):
         r = self.pr("doctor", "--host", "claude", "--run-tests")
         self.assertEqual(r.returncode, 1)
         self.assertIn("exit 3", r.stdout)
+
+
+
+class FailureCatalogue(RepoCase):
+    """Spec 2026-12-15-failure-catalogue-gaps: AC-4 and AC-6 to AC-9."""
+
+    def test_a_verifier_failure_is_classified_uses_no_round_and_a_retry_completes(self):
+        """AC-4 (cases 06 and 07)."""
+        self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)
+        self.write_findings([finding("F1", priority="P3")])
+        self.set_report(1, report([verdict("F1")]))
+        self.env["FAKE_FAIL"] = "1"
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual((self.state()["round"], self.state()["status"]), (0, "reviewing"))
+        sys.path.insert(0, str(KIT / "plugins" / "core" / "lib"))
+        import ledger
+        rows = ledger.read_lines(self.repo, "runs.jsonl")
+        self.assertEqual((rows[-1]["failure"], rows[-1]["round"]), ("cli-exit", 0))
+        self.env.pop("FAKE_FAIL")
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual((self.state()["round"], self.state()["status"]), (1, "agreed"))
+        card = json.loads(subprocess.run([sys.executable, str(KIT / "plugins/core/lib/scorecard.py"), "--json"], cwd=self.repo,
+                                         capture_output=True, text=True, env=self.env).stdout)
+        v = card["versions"][0]
+        self.assertEqual((v["verifier_failures"], v["reviews"]["rounds"]), ({"cli-exit": 1}, 1))
+
+    def test_the_doctor_checks_that_docker_builds_leave_the_agent_files_out(self):
+        """AC-6 (case 16)."""
+        self.write("Dockerfile", "FROM scratch\nCOPY . /app\n")
+        self.write(".dockerignore", "*.md\n.git\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "docker")
+        r = self.pr("doctor", "--host", "claude")
+        self.assertIn("[warn] .dockerignore", r.stdout)
+        self.assertIn("**/AGENTS.md", r.stdout)
+        self.write(".dockerignore", "**/AGENTS.md\n**/CLAUDE.md\n**/.claude\n**/.codex\n**/.agent-kit\n")
+        r = self.pr("doctor", "--host", "claude")
+        self.assertIn("[ok  ] .dockerignore", r.stdout)
+
+    def test_aliased_mounts_are_found_in_linux_and_macos_mount_tables(self):
+        """AC-7 (case 20)."""
+        repo = "/home/u/app"
+        info = ("22 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                "40 22 8:1 /home/u/app /mnt/copy rw - ext4 /dev/sda1 rw\n"
+                "41 22 8:1 /home/u/other /mnt/other rw - ext4 /dev/sda1 rw\n"
+                "42 22 8:1 /home /srv/homes rw - ext4 /dev/sda1 rw\n"
+                "43 22 0:5 / /proc rw - proc proc rw\n")
+        found = xv.aliased_mounts(repo, mountinfo=info)
+        self.assertEqual(sorted(found), ["/mnt/copy", "/srv/homes"])
+        mac = ("/dev/disk3s1 on / (apfs, local, journaled)\n"
+               "/Users/u/app on /Volumes/alias (nullfs, local)\n"
+               "/Users/u/other on /Volumes/other (nullfs, local)\n"
+               "bindfs on /Volumes/fuse (macfuse, nodev, nosuid)\n")
+        found = xv.aliased_mounts("/Users/u/app", mount_output=mac)
+        self.assertEqual(sorted(found), ["/Volumes/alias", "/Volumes/fuse"])
+        self.assertEqual(xv.aliased_mounts("/Users/u/app", mount_output="/dev/disk3s1 on / (apfs, local)\n"), [])
+
+    def test_the_user_folders_of_the_macos_sandbox_can_be_closed(self):
+        """AC-8 (case 22)."""
+        from unittest import mock
+        with mock.patch.object(xv, "user_dirs", return_value=["/var/folders/x/T", "/var/folders/x/C"]):
+            self.assertEqual(xv.sandbox_writable({}, ["/extra"]), ["/var/folders/x/T", "/var/folders/x/C", "/extra"])
+            self.assertEqual(xv.sandbox_writable({"sandbox_user_dirs": False}, ["/extra"]), ["/extra"])
+        meta, _ = xv.parse_profile_text("---\nsandbox_user_dirs: false\n---\n")
+        self.assertEqual(xv.profile_problems(meta), [])
+        if sys.platform == "darwin":
+            r = self.pr("doctor", "--host", "claude")
+            self.assertIn("sandbox: your temp and cache folders stay writable", r.stdout)
+
+    def test_the_review_guidelines_ask_for_the_project_side_checks(self):
+        """AC-9 (cases 08, 09, 13)."""
+        text = (KIT / "plugins/core/skills/pr-review/guidelines.md").read_text()
+        for words in ("unit, currency and period", "answer key", "head"):
+            self.assertIn(words, text)
+
+
+
+class FourthReview(RepoCase):
+    """Regression tests for the fourth review (15/12/2026): zero tests, verifier exits, ledger privacy, reports,
+    .dockerignore, the trusted profile's sandbox setting, and an unreadable mount table."""
+
+    def ledger_rows(self):
+        sys.path.insert(0, str(KIT / "plugins" / "core" / "lib"))
+        import ledger
+        return ledger.read_lines(self.repo, "runs.jsonl")
+
+    def test_p1_a_verifier_that_exits_with_an_error_is_not_trusted_even_with_a_report(self):
+        self.assertEqual(self.pr("start", "--host", "codex").returncode, 0)       # the verifier is claude
+        self.write_findings([finding("F1", priority="P3")])
+        self.set_report(1, report([verdict("F1")]))
+        self.env["FAKE_EXIT_CODE"] = "1"
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual((self.state()["round"], self.state()["status"]), (0, "reviewing"))
+        self.assertEqual(self.ledger_rows()[-1]["failure"], "cli-exit")
+
+    def test_p2_a_failure_records_no_text_from_the_verifier(self):
+        self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)
+        self.write_findings([finding("F1", priority="P3")])
+        self.set_report(1, report([verdict("F1")]))
+        self.env.update(FAKE_FAIL="1", FAKE_STDERR="ran: git push --force origin secret-branch")
+        self.assertEqual(self.pr("verify").returncode, 2)
+        raw = (self.repo / ".agent-kit" / "ledger" / "runs.jsonl").read_text()
+        self.assertNotIn("secret-branch", raw)
+        self.assertEqual(self.ledger_rows()[-1]["failure"], "cli-exit")
+
+    def test_p2_a_report_without_its_required_fields_is_a_classified_failure(self):
+        self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)
+        self.write_findings([finding("F1", priority="P3")])
+        self.set_report(1, {"summary": "valid JSON, but no findings"})
+        r = self.pr("verify")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.ledger_rows()[-1]["failure"], "no-report")
+        self.assertEqual(self.state()["round"], 0)
+
+    def test_p2_a_verdict_outside_the_schema_is_no_report(self):
+        """External review F6 (15/12/2026): `"confirmed "` took a deferred P1 to the human gate."""
+        for word, result in (("confirmed ", (2, 0, "reviewing", "no-report")), ("confirmed", (20, 1, "human_gate", None))):
+            with self.subTest(word=word):
+                shutil.rmtree(self.repo / ".agent-kit" / "runs", ignore_errors=True)
+                shutil.rmtree(self.repo / ".agent-kit" / "ledger", ignore_errors=True)
+                shutil.rmtree(self.capture / "round-1", ignore_errors=True)
+                self.assertEqual(self.pr("start", "--host", "claude").returncode, 0)
+                row = finding("F1", priority="P1", status="deferred")
+                row["response"] = "Pending user decision"
+                self.write_findings([row])
+                self.set_report(1, report([verdict("F1", verdict=word)]))
+                r = self.pr("verify")
+                st = self.state()
+                self.assertEqual((r.returncode, st["round"], st["status"], self.ledger_rows()[-1].get("failure")), result,
+                                 r.stdout + r.stderr)
+
+    def test_p2_agent_files_that_git_ignores_still_go_into_the_image(self):
+        """Re-review of the S round, S8: the inventory came from git, so a git-ignored guard.json was not checked."""
+        self.write("Dockerfile", "FROM scratch\nCOPY . /source\n")
+        self.write(".agent-kit/guard.json", '{"rules": []}')
+        self.write(".claude/settings.local.json", "{}")
+        self.write("node_modules/pkg/AGENTS.md", "x\n")
+        self.write(".gitignore", ".agent-kit/guard.json\n.claude/\nnode_modules/\n")
+        rules = ["**/AGENTS.md", "**/CLAUDE.md", "**/.codex", "**/.agent-kit/project.md", "node_modules"]
+        self.write(".dockerignore", "\n".join(rules) + "\n")
+        line, = self.doctor_dockerignore()
+        self.assertIn("[warn]", line)
+        self.assertIn(".agent-kit/guard.json", line)
+        self.assertIn(".claude", line)
+        self.assertNotIn("node_modules", line)                  # excluded by .dockerignore: not even walked
+        self.write(".dockerignore", "\n".join(rules[:3] + ["**/.agent-kit", "**/.claude", "node_modules"]) + "\n")
+        self.assertIn("[ok  ]", self.doctor_dockerignore()[0])
+
+    def test_p2_an_ignore_file_that_misses_a_real_agent_file_is_a_warning(self):
+        """External review F8 (15/12/2026): `**/.agent-kit/project.md` passed the probe while guard.json was sent."""
+        self.write("Dockerfile", "FROM scratch\nCOPY . /source\n")
+        self.write(".agent-kit/guard.json", '{"rules": []}')
+        rules = ["**/AGENTS.md", "**/CLAUDE.md", "**/.claude", "**/.codex"]
+        for last, level in (("**/.agent-kit/project.md", "[warn]"), ("**/.agent-kit", "[ok  ]")):
+            with self.subTest(last=last):
+                self.write(".dockerignore", "\n".join(rules + [last]) + "\n")
+                lines = self.doctor_dockerignore()
+                self.assertTrue(lines and level in lines[0], lines)
+                if level == "[warn]":
+                    self.assertIn(".agent-kit/guard.json", lines[0])
+
+    def doctor_dockerignore(self):
+        return [l for l in self.pr("doctor", "--host", "claude").stdout.splitlines() if ".dockerignore" in l]
+
+    def test_an_allow_list_cannot_bring_agent_files_back_unseen(self):
+        """Independent review of 15/12/2026, P2: only the root and app/ were probed, so `*` then `!src` passed."""
+        self.write("Dockerfile", "FROM scratch\nCOPY . /\n")
+        self.write("src/CLAUDE.md", "x\n")
+        self.write("src/deep/AGENTS.md", "x\n")
+        self.write("src/a.py", "")
+        allow = "*\n!src\n"
+        for ignore, open_ in ((allow, True), (allow + "**/CLAUDE.md\n**/AGENTS.md\n**/.claude\n**/.codex\n**/.agent-kit\n", False),
+                              ("\n".join(xv.AGENT_PROBES) + "\n", False)):
+            with self.subTest(ignore=ignore):
+                self.write(".dockerignore", ignore)
+                gaps = xv.dockerignore_gaps(self.repo)[1]
+                self.assertEqual(bool(gaps), open_, gaps)
+                if open_:
+                    self.assertIn("**/CLAUDE.md", gaps[0][1])
+                    self.assertIn("**/AGENTS.md", gaps[0][1])
+
+    def test_p2_dockerignore_negations_untracked_dockerfiles_and_specific_ignore_files(self):
+        full = "**/AGENTS.md\n**/CLAUDE.md\n**/.claude\n**/.codex\n**/.agent-kit\n"
+        self.write("Dockerfile", "FROM scratch\n")                 # not committed: it still builds an image
+        self.write(".dockerignore", full + "!AGENTS.md\n")
+        lines = self.doctor_dockerignore()
+        self.assertTrue(any("[warn]" in l and "AGENTS.md" in l for l in lines), lines)
+        self.write(".dockerignore", full)
+        self.assertTrue(any("[ok  ]" in l for l in self.doctor_dockerignore()))
+        self.write("Dockerfile.dockerignore", "node_modules\n")       # Docker prefers this one for ./Dockerfile
+        self.assertTrue(any("[warn]" in l and "Dockerfile.dockerignore" in l for l in self.doctor_dockerignore()))
+
+    def test_p2_the_sandbox_line_follows_the_trusted_profile(self):
+        if sys.platform != "darwin":
+            self.skipTest("macOS sandbox setting")
+        self.write(".agent-kit/project.md", PROFILE.replace("language: en\n", "language: en\nsandbox_user_dirs: false\n"))
+        self.git("commit", "-q", "-am", "the branch closes the user folders")
+        out = self.pr("doctor", "--host", "claude").stdout
+        self.assertIn("stay writable", out)
+        self.assertNotIn("are closed", out)
+
+    def test_p2_an_unreadable_mount_table_is_not_a_clean_one(self):
+        from unittest import mock
+        failed = subprocess.CompletedProcess(["mount"], 1, "", "mount: permission denied")
+        with mock.patch.object(xv.subprocess, "run", return_value=failed), mock.patch.object(xv.sys, "platform", "darwin"):
+            self.assertIsNone(xv.aliased_mounts(str(self.repo)))
 
 
 if __name__ == "__main__":

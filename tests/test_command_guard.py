@@ -1,5 +1,6 @@
 """command_guard.py: parsing of compound and wrapped commands, policy rules, the hook contract, fail-closed."""
 import json
+import sys
 import unittest
 
 from helpers import KIT, RepoCase
@@ -95,6 +96,25 @@ class Guard(RepoCase):
     def hook(self, payload):
         r = self.run_script(GUARD, "hook", stdin=json.dumps(payload))
         return r, (json.loads(r.stdout) if r.stdout.strip() else None)
+
+    def test_a_shell_variable_where_a_rule_decides_is_blocked(self):
+        """Spec failure-catalogue-gaps, AC-5 (case 11: zsh passes `$t` as one word, bash splits it)."""
+        for line in ("make -n $t", "make ${TARGET}", "make -n $(echo deploy-x)", "git $sub origin main",
+                     "git branch $flags feature", "firebase $what"):
+            with self.subTest(line=line):
+                r = self.check(line)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("shell variable", r.stdout)
+        for line in ("git log $ref", "git diff $base..HEAD", "make -j$(nproc) test", "echo $HOME", "fvm flutter test $args"):
+            with self.subTest(line=line):
+                r = self.check(line)
+                self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_dry_run_of_a_blocked_target_is_blocked_too(self):
+        """Spec failure-catalogue-gaps, AC-5 (case 12: `make -n` still runs $(MAKE) lines and $(shell ...))."""
+        for line in ("make -n deploy-x", "make --dry-run firebase-deploy-cf", "make -n -C app release-1"):
+            with self.subTest(line=line):
+                self.assertEqual(self.check(line).returncode, 1)
 
     def test_blocked_commands(self):
         for line in BLOCKED:
@@ -209,6 +229,47 @@ class Guard(RepoCase):
         others = [h for event, groups in hooks.items() if event != "PreToolUse" for g in groups for h in g["hooks"]]
         self.assertFalse(any("onFailure" in h for h in others), "context and stop hooks fail open, and say so")
 
+
+class SubstitutionsAndQuotes(RepoCase):
+    """Independent review of 15/12/2026: what the shell replaces, and what it leaves alone."""
+
+    def decide(self, rules, line):
+        import command_guard
+        return command_guard.decide(rules, line)[0]
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(GUARD.parent))
+
+    def test_p1_a_substitution_is_one_unknown_word(self):
+        rules = POLICY["rules"]
+        for line in ("git -C $(pwd) push", "git -C $(git rev-parse --show-toplevel) commit -m x", "make -j$(nproc) release-x",
+                     "make -j$(sysctl -n hw.ncpu) firebase-deploy-cf", "make VERSION=$(cat VERSION) release-x",
+                     "git -C `git rev-parse --show-toplevel` push", "git -C $(dirname $(pwd)) push", "git -C $((1+1)) push",
+                     'git -C "$(pwd)" push', "git -C $(echo ')') push", "echo $(git push)", "x=$(git push)", 'echo "$(echo `git push`)"'):
+            with self.subTest(line):
+                self.assertTrue(self.decide(rules, line))
+        for line in ("make -j$(nproc) test", "git -C $(pwd) status", "git log $(git rev-parse HEAD)", "echo $(date) && git status",
+                     "git diff $(git merge-base main HEAD)", "cat $(git ls-files)", "make VERSION=$(git describe) build"):
+            with self.subTest(control=line):
+                self.assertFalse(self.decide(rules, line))
+
+    def test_p2_a_dollar_the_shell_leaves_alone_is_text(self):
+        rules = [{"id": "nv", "command": "git", "args": ["commit"], "flags": ["--no-verify"], "reason": "r"}]
+        for line in ("git commit -m 'Price is $5'", "git commit -m 'document $HOME'", 'git commit -m "costs \\$5"', "git commit -m costs\\ \\$5",
+                     'git commit -m "$msg"', 'git commit --message "$msg" -F "$file"', 'git commit -m "$(cat msg)"'):
+            with self.subTest(line):
+                self.assertFalse(self.decide(rules, line))
+        for line in ('git commit "$flag"', "git commit $flag -m x", "git commit --no-verify -m 'a $5'", "bash -c 'git commit $flag'"):
+            with self.subTest(control=line):
+                self.assertTrue(self.decide(rules, line))
+
+    def test_p2_one_variable_can_hold_every_word_that_is_left(self):
+        rules = [{"id": "pm", "command": "gh", "args": ["pr", "merge"], "reason": "r"}]
+        for line, blocked in (("gh $args", True), ("gh pr $x 5", True), ("gh pr merge 5", True), ("gh pr", False), ("gh", False),
+                              ("gh issue $x", False), ("gh pr list $x", False), ("gh 'pr $x'", False)):
+            with self.subTest(line):
+                self.assertEqual(self.decide(rules, line), blocked)
 
 if __name__ == "__main__":
     unittest.main()

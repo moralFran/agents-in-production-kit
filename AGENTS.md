@@ -22,9 +22,21 @@ agent editing it.
 - Content is in English. No secrets, tokens, client or personal data, or machine-specific absolute paths in any
   component; use `${CLAUDE_PLUGIN_ROOT}` for files inside a plugin.
 - After any change: `python3 scripts/kit build` then `python3 scripts/kit check`, which must end with `check: ok`.
-- After any change to a script (`plugins/*/skills/*/scripts/`, `scripts/kit`): `python3 scripts/kit test` must pass.
+- After any change to a script (`plugins/*/skills/*/scripts/`, `plugins/*/lib/`, `scripts/kit`): `python3 scripts/kit
+  test` must pass, and before a commit `python3 scripts/kit test --pythons` (once per Python from 3.9 found here;
+  it fails when no 3.9 is found).
   Add a test in `tests/` for every bug you fix or behaviour you add. The tests use fake `codex`/`claude` CLIs
   (`tests/fakecli.py`) and throwaway git repositories; they never call a model.
+  They never write the user's hook log either: `kit test` and `tests/helpers.py` point `AGENT_KIT_STATE` at a
+  temp folder, and a test that runs a hook reads its lines from there (`self.hook_lines()`).
+- A change to how the kit runs or judges a project's tests (`testrun.py`, `run_plan`, bug-fix red/green, doctor's
+  test check) also needs `python3 scripts/kit gate --baseline <copy of the previous version> --battery-sha <hash>`
+  to end with `release allowed`. The battery in `tests/battery/` and its expectations are frozen by an independent
+  reviewer; the hash of `SHA256SUMS` comes from that reviewer, never from this checkout. Never edit the battery to
+  make a change pass.
+- What the test runner protects against: honest mistakes of an agent or a developer in an ordinary project. It does not
+  defend against a project built to deceive it. A finding blocks a release when it happens in normal use or can
+  destroy or leak data; any other is written down as a known limit (bug-fix skill, "Known limits").
 - `python3 scripts/kit test --live` runs the opt-in live evals in `tests/live/` (real `claude`/`codex` CLIs on the
   plan login, minutes per case): subagents keep the guard, the repository rules, the kit context and the project
   memory's current rules. The Codex case fails at once when the copy of the plugin Codex runs is not this checkout.

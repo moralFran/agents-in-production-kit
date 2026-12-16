@@ -33,6 +33,16 @@ Withdrawn and deferred findings too: the author may have dropped a real problem,
 5. `evidence`: quote code with `file:line` and include the relevant part of command output. `commands`: every command
    you ran for this finding.
 
+## Independent checks
+For each changed behaviour at risk, derive a counterexample and a passing control from the contract.
+Change one input the author did not cover. Check the actual outcome and which tests ran. Compare with
+earlier evidence when available and flag repeated violations of the same invariant.
+
+For every reproducible P0 or P1, including missed findings, and each regression, supply a runnable test.
+Reuse an existing reproducer when it covers the failure. Put any new test in a separate file in this copy.
+Include the path, command and actual result in `evidence` and record the run in `tests_run`. If execution
+is blocked, state why and what remains uncertain.
+
 ## Then
 - `missed`: problems of priority **P0 or P1** in this change that the review does not contain, each with evidence.
   Mention P2 and P3 observations only in `summary`.

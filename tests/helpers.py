@@ -9,6 +9,10 @@ import unittest
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent
+if not os.environ.get("AGENT_KIT_STATE"):                 # a test run outside `kit test`: same rule, never the user's log
+    import atexit
+    os.environ["AGENT_KIT_STATE"] = tempfile.mkdtemp(prefix="kit-test-state-")
+    atexit.register(shutil.rmtree, os.environ["AGENT_KIT_STATE"], ignore_errors=True)
 PR_REVIEW = KIT / "plugins" / "core" / "skills" / "pr-review" / "scripts" / "pr_review.py"
 MEMORY = KIT / "plugins" / "core" / "skills" / "project-memory" / "scripts" / "memory.py"
 
@@ -64,9 +68,11 @@ class RepoCase(unittest.TestCase):
         self.reports.mkdir()
         self.capture = self.tmp / "capture"
         self.capture.mkdir()
+        self.kit_state = self.tmp / "state"                 # this test's own hook log
         self.env = {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
-                    "FAKE_REPORTS": str(self.reports), "FAKE_CAPTURE": str(self.capture)}
-        for k in ("FAKE_LOGGED_OUT", "FAKE_FAIL", "FAKE_WRITE_FILE", "FAKE_APPEND_LATIN1", "FAKE_WRITE_BINARY", "FAKE_NO_OUTPUT", "CLAUDE_CODE_SESSION_ID",
+                    "FAKE_REPORTS": str(self.reports), "FAKE_CAPTURE": str(self.capture), "AGENT_KIT_STATE": str(self.kit_state)}
+        self.env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONDONTWRITEBYTECODE="1")   # pytest as the projects run it
+        for k in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "FAKE_LOGGED_OUT", "FAKE_FAIL", "FAKE_WRITE_FILE", "FAKE_APPEND_LATIN1", "FAKE_WRITE_BINARY", "FAKE_NO_OUTPUT", "CLAUDE_CODE_SESSION_ID",
                   "CODEX_THREAD_ID", "GIT_CONFIG_GLOBAL",
                   "CODEX_SESSION_ID", "PLUGIN_ROOT", "CODEX_SANDBOX"):
             self.env.pop(k, None)
@@ -103,6 +109,10 @@ class RepoCase(unittest.TestCase):
 
     def mem(self, *args, **kw):
         return self.run_script(MEMORY, *args, **kw)
+
+    def hook_lines(self, name="hooks.jsonl"):
+        f = self.kit_state / "log" / name
+        return [json.loads(line) for line in f.read_text().splitlines()] if f.exists() else []
 
     def set_report(self, rnd, rep):
         (self.reports / f"round-{rnd}.json").write_text(json.dumps(rep))

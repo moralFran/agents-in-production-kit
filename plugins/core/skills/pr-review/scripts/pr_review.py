@@ -31,6 +31,8 @@ from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SKILL.parent.parent / "lib"))
+import ledger  # noqa: E402
+import testrun  # noqa: E402
 import xvendor as xv  # noqa: E402
 
 xv.PROG = "pr_review"
@@ -106,8 +108,10 @@ def start(args):
     (d / "changed-files.txt").write_text(files + "\n")
     st = {"host": host, "verifier": verifier, "session": xv.current_session(), "branch": branch, "base": base, "merge_base": merge_base,
           "base_snapshot": base_snap, "head": git("rev-parse", "HEAD", cwd=root), "snapshots": [s0], "round": 0, "status": "reviewing",
-          "finding_ids": [], "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+          "finding_ids": [], "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+          "kit": ledger.kit_version(), "verifier_model": xv.verifier_model(verifier)}
     save_state(d, st)
+    xv.ledger_record(root, d, "pr-review", st)
     print(f"run: {d}")
     print(f"branch {branch} vs {base} (merge base {merge_base[:10]}); {len(files.splitlines())} file(s) changed")
     print(f"diff: {d / 'pr.diff'}")
@@ -356,7 +360,11 @@ def verify(args):
             report = xv.run_verifier(st["verifier"], wt, build_prompt(n, st["verifier"]), VERIFY_SCHEMA, meta, d,
                                      meta["timeout_minutes"] * 60)
         except subprocess.TimeoutExpired:
-            die(f"the verifier did not finish in {meta['timeout_minutes']} minutes")
+            xv.verifier_failed(root, d, "pr-review", st, "timeout",
+                               f"the verifier did not finish in {meta['timeout_minutes']} minutes; no round was used",
+                               f"{meta['timeout_minutes']} min")
+        except xv.VerifierFailure as e:
+            xv.verifier_failed(root, d, "pr-review", st, e.kind, f"{e}; no round was used, run verify again", e.detail)
         (d / f"round-{n}.verify.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
         patch = xv.changed_files(wt, sn)
         if patch.strip():
@@ -373,9 +381,20 @@ def verify(args):
         st["status"] = "human_gate"            # out of rounds, or only the user's decisions are left
     else:
         st["status"] = "work"
+    verdicts = {}
+    for v in report["findings"]:
+        verdicts[v["verdict"]] = verdicts.get(v["verdict"], 0) + 1
     st.setdefault("history", []).append({"round": n, "secs": round(time.time() - t0), "discrepancies": len(disc),
-                                         "pending_fixes": len(pending)})
+                                         "pending_fixes": len(pending), "verdicts": verdicts,
+                                         "verifier_model": xv.verifier_model(st["verifier"]),
+                                         "missed": len(report["missed"]), "regressions": len(report["regressions"])})
+    st["verifier_model"] = xv.verifier_model(st["verifier"])   # the model this round ran, if the setting changed
     save_state(d, st)
+    counts = {"by_priority": {}, "by_status": {}}
+    for f in data["findings"]:
+        for key, name in (("by_priority", f["priority"]), ("by_status", f["status"])):
+            counts[key][name] = counts[key].get(name, 0) + 1
+    xv.ledger_record(root, d, "pr-review", st, {"findings": counts}, xv.run_prints(shadow, st["base_snapshot"], sn))
     render_summary(d, st, data, report, disc, pending, shadow)
     print(f"round {n} done in {round(time.time() - t0)} s: {len(disc)} discrepancy(ies), {len(pending)} pending fix(es)")
     for x in disc + pending:
@@ -438,13 +457,41 @@ def doctor(args):
             add("fail" if problem else "ok", "isolation for setup and test commands",
                 f"{problem}; or set `isolate_commands: false`" if problem
                 else ("sandbox-exec" if sys.platform == "darwin" else "bubblewrap"))
+        aliases = xv.aliased_mounts(root)
+        add("warn" if aliases or aliases is None else "ok", "mounts",
+            "the mount table could not be read, so a path that exposes this checkout cannot be ruled out"
+            if aliases is None else
+            ("another path exposes this checkout, and a command could write it there: " + ", ".join(aliases))
+            if aliases else "no bind or FUSE mount exposes this checkout under another path")
 
+    dockerfiles, gaps = xv.dockerignore_gaps(root)
+    for ign, missing in gaps:
+        where = ign.relative_to(root) if ign.exists() else f"{ign.relative_to(root)} (missing)"
+        add("warn", ".dockerignore", f"{where} lets {', '.join(missing)} into images; add those lines, after any `!` "
+            "line that brings them back (`*.md` or `AGENTS.md` alone match only the build context's root)")
+    if dockerfiles and not gaps:
+        add("ok", ".dockerignore", "agent instructions stay out of images at every depth")
     try:
         found = xv.trusted_base(root, args.base)         # never from this branch's own profile
         add("ok", "base branch", found)
     except SystemExit:
         found = None
         add("fail", "base branch", "not found or not allowed (see the message above)")
+    if sys.platform == "darwin" and meta.get("isolate_commands", True) is not False:
+        # the setting that applies is the trusted profile's (the base), as for every command the review runs
+        try:
+            smeta = xv.trusted_profile(root, git("merge-base", found, "HEAD", cwd=root))[0] if found else None
+        except SystemExit:
+            smeta = None
+        if smeta is None:
+            add("warn", "sandbox", "the trusted profile could not be read, so whether your temp and cache folders stay "
+                "writable is unknown")
+        elif smeta.get("sandbox_user_dirs", True) is not False:
+            add("warn", "sandbox", "your temp and cache folders stay writable for setup and test commands ("
+                + ", ".join(xv.user_dirs()) + "): Java and some compilers need them; `sandbox_user_dirs: false` in the "
+                "base branch's profile closes them")
+        else:
+            add("ok", "sandbox", "your temp and cache folders are closed (`sandbox_user_dirs: false` in the trusted profile)")
     for w in xv.profile_warnings(meta):
         add("warn", "project profile", w)
 
@@ -464,10 +511,13 @@ def doctor(args):
         add("warn", f"live call to {verifier}", "skipped; `--live` proves the login works (a revoked token "
             "still passes the status check)")
 
-    cmd = meta.get("test_command") or ""
+    def label(m, trusted=True):
+        name = "test_steps" if m.get("test_steps") else f"test_command `{m.get('test_command')}`"
+        return name + (" (trusted profile)" if trusted else "")
+
     if args.run_tests:
-        # the command that runs comes from the trusted profile (the base version when this branch changed it),
-        # so it is looked up even when this checkout's profile has none
+        # the plan that runs comes from the trusted profile (the base version when this branch changed it), so it is
+        # looked up even when this checkout's profile has none
         if not found:                                    # HEAD would make the branch's own profile trusted
             add("fail", "test_command", "not run: no trusted base to take the profile from (pass --base)")
             report()
@@ -477,10 +527,15 @@ def doctor(args):
         except SystemExit:
             add("fail", "test_command", "no trusted profile to take the command from (see the message above)")
             report()
-        cmd = tmeta.get("test_command") or ""
-        if not cmd:
-            add("warn", "test_command", "the trusted profile has none, so nothing ran")
+        try:
+            plan = testrun.plan_from_profile(tmeta)      # the whole plan is checked before setup or any step runs
+        except testrun.Refused as e:
+            plan = None
+            add("fail", label(tmeta), str(e))
         else:
+            if plan is None:
+                add("warn", "test_command", "the trusted profile has none, so nothing ran")
+        if plan is not None:
             # like a review: the current files in a throwaway copy, the checkout itself not writable
             t0 = time.time()
             tmp = Path(tempfile.mkdtemp(prefix="agent-kit-doctor-"))
@@ -488,18 +543,26 @@ def doctor(args):
                 shadow = xv.Shadow(tmp, root).init()
                 snap = shadow.capture_tree("doctor snapshot", shadow.import_commit(merge_base, "doctor base"))
                 with xv.copy_of(shadow, snap, tmeta, root, prefix="doctor-") as wt:
-                    code, out = xv.run_isolated(cmd, wt, tmeta, tmeta["timeout_minutes"] * 60, protect=[root])
-                tail = out.splitlines()[-1:] or [""]
-                add("ok" if code == 0 else "fail", f"test_command `{cmd}` (trusted profile)",
-                    f"exit {code} in {round(time.time() - t0)} s, in a throwaway copy: {tail[0][:150]}")
+                    run = xv.run_plan(plan, wt, tmeta["timeout_minutes"] * 60, tmeta, protect=[root])
+                state, why = xv.suite_verdict(run)
+                level = {"passes": "ok", "passes-unproven": "warn"}.get(state, "fail")
+                last = next((x for x in reversed(run[-1].output.splitlines()) if x.strip()), "") if run else ""
+                add(level, label(tmeta), f"{why}; {round(time.time() - t0)} s in a throwaway copy"
+                    + (f"; last line: {last.strip()[:150]}" if last and state != "fails" else ""))
             except SystemExit:
-                add("fail", f"test_command `{cmd}`", "the throwaway copy could not be prepared (see the message above)")
+                add("fail", label(tmeta), "the throwaway copy could not be prepared (see the message above)")
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-    elif not cmd:
-        add("warn", "test_command", "empty: the verifier will look for the tests on its own")
     else:
-        add("warn", f"test_command `{cmd}`", "not run; `--run-tests` runs it")
+        try:
+            plan = testrun.plan_from_profile(meta)
+        except testrun.Refused as e:
+            add("fail", label(meta, False), str(e))
+        else:
+            if plan is None:
+                add("warn", "test_command", "empty: the verifier will look for the tests on its own")
+            else:
+                add("warn", label(meta, False), "not run; `--run-tests` runs it")
 
     mem = root / ".agent-kit" / "memory"
     script = SKILL.parent / "project-memory" / "scripts" / "memory.py"
