@@ -19,6 +19,18 @@ For each reproducible P0 or P1 and each regression, supply a runnable test. Reus
 or leave a new test file in this copy. Give its path, command and result in the evidence and `tests_run`. If blocked, explain
 what prevented execution and what remains uncertain. Identify any repeated violation of the same invariant.
 
+## When the kit cannot read the runner
+Only when "This run" says so. The script ran the same command before and after the fix: it failed, then it exited 0. It
+does not know which test ran. Read `red.txt` and `green.txt` yourself, rerun the command when the output is not clear,
+and answer from what they show, never from what `bug.md` says:
+- `failed_test`, `failed_test_file`: the test that failed before the fix, and its path from the repository root. Leave
+  both empty when the output does not show a test that ran and failed.
+- `failed_before`: that test ran and failed on an assertion (or error) that the reported bug causes. Answer false for a
+  build, import or setup error, a missing dependency, or a command that failed before the tests.
+- `passed_after`: the same test ran and passed after the fix. Answer false when it was skipped, filtered out, renamed or
+  removed, when no test ran, or when the output does not show it and you could not check it.
+- `output_evidence`: the lines of both files that show it.
+
 ## Answer
 1. `test_reproduces_bug`: does the test fail for the reason in the report, through the same path a user would hit? A
    test that fails for another reason (an import error, a wrong fixture, an assertion on something else) does not

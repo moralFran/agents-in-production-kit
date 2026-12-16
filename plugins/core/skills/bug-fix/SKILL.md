@@ -38,11 +38,14 @@ unless your user settings send Claude elsewhere: an `apiKeyHelper`, Bedrock or V
   cases actually ran. Keep the reproducer narrow enough that a passing control cannot mask its failure.
 - Write the smallest test that fails **because of the bug**: it should assert the expected behaviour from the report,
   through the same path a user hits. It must not fail for another reason (missing fixture, import error, typo).
-- Find the pytest command that runs only this test (for example `pytest -q tests/test_cart.py::test_refund`); see
-  "How the kit runs and judges the reproducer" below.
+- Put the test in a file of its own or in a test file, not in the file you will fix: that file may not change.
+- Find the command that runs only this test. With pytest (`pytest -q tests/test_cart.py::test_refund`) the kit proves
+  red and green by itself. With any other runner (`npx jest src/cart.test.ts -t refund`, `go test ./cart -run
+  TestRefund -v`, `flutter test test/cart_test.dart --plain-name refund`) add `--verifier-reads-output`, and use the
+  option that prints each test's name. See "How the kit runs and judges the reproducer" below.
 - Run:
   ```
-  bugfix.py start --host <claude|codex> --test-cmd "<command>" --title "<short bug title>"
+  bugfix.py start --host <claude|codex> --test-cmd "<command>" --title "<short bug title>" [--verifier-reads-output]
   ```
   Exit 5 means the test passes without the fix: it does not reproduce the bug. Rewrite it and try again.
   Exit 6 means the command gave no result: it hit the time limit, could not run, or failed without a failed test.
@@ -86,11 +89,17 @@ How the kit runs and judges the reproducer (`--test-cmd` or `--test-step-json`) 
 first that fails. The steps of one run share a temp folder with the setup, and red, green, the full suite and the
 verifier each get their own clean copy. The whole plan is checked before anything runs; a refusal reads
 `test plan refused at step N (code): ...`.
-- **This version reads pytest only.** The reproducer needs a pytest step: `pytest ...`, `py.test ...` or
+- **The kit reads pytest only.** For automatic proof the reproducer needs a pytest step: `pytest ...`, `py.test ...` or
   `python -m pytest ...`. The kit writes the JUnit report to a fresh file of its own (your `--junitxml` or
   `{report}` is redirected there; two report options are refused) and judges the step by that report and its exit
   status. A `pytest` that is a file of the project counts only when it is pytest's own entry script. Any other runner
-  (unittest, jest, go, flutter, a script, `make test`) is refused as a reproducer (`no-adapter`).
+  (unittest, jest, go, flutter, a script, `make test`) is refused as a reproducer (`no-adapter`) unless you ask for the
+  next mode.
+- **Any other runner: `--verifier-reads-output`.** The command must fail before the fix and pass after it, and the files
+  of the red state may not change. The verifier reads both outputs and names the test that failed, says whether the bug
+  made it fail, and whether that same test passed. A "no", or a test file that changed, is an open item. The result says
+  "test result read by the verifier, not proven by the kit": repeat that to the user. Never use it to get around a
+  refusal of a pytest command.
 - **Red** is a pytest step that failed with failed tests: their ids, parameters included (`test_x::test_a[10]`), are
   kept, with the files that can hold them (every file whose path ends like the one pytest reports) and the
   `conftest.py` files above those: they may not change before green, even when they were already committed. An error (a file that does not load, a missing fixture), a skip, a report that is

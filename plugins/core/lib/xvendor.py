@@ -802,7 +802,8 @@ class Shadow:
         return git(*self.CONF, "show", f"{commit}:{path}", cwd=self.dir, env=self.env, check=False, raw=True)
 
     def names(self, *args):
-        """Changed paths between two commits, exactly as stored (no quoting of non-ASCII names)."""
+        """Changed paths between two commits, exactly as stored (no quoting of non-ASCII names). A moved file gives only
+        its new path; pass `--no-renames` to see the old one too."""
         return [p for p in self.g(*DIFF_CONF, "diff", "--no-ext-diff", "--name-only", "-z", *args,
                                   strip=False).split("\0") if p]
 

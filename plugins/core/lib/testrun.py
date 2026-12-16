@@ -382,10 +382,15 @@ def reproducer_problem(plan):
     """Why a plan cannot prove red and green (bug-fix needs a step whose runner the kit reads), or None."""
     proving = [s for s in plan.steps if s.evidence == "pytest"]
     if not proving:
+        last = next((s for s in plan.steps if runner_of(s) == "pytest"), None)
+        if last:
+            return Refused("no-adapter", "no step can prove a test: the pytest step is declared with evidence `exit`; "
+                           "declare it with evidence `pytest`", last.number)
         last = plan.steps[-1]
         what = f"`{os.path.basename(last.run[0])}`"
         return Refused("no-adapter", f"no step can prove a test: {what} has no adapter yet (this version reads pytest "
-                       "only), and an `exit` step proves no test", last.number)
+                       "only), and an `exit` step proves no test. `bugfix.py start --verifier-reads-output` runs it and "
+                       "has the verifier read the output", last.number)
     return None
 
 
